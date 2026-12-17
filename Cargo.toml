@@ -1,0 +1,55 @@
+[package]
+name = "memslab"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/al8n/memslab"
+documentation = "https://docs.rs/memslab"
+readme = "README.md"
+description = "A thread-per-core buffer pool: page-aligned slab arenas, size-classed slots behind a u16 free list, and RAII leases. 0.0.0 ships the heap baseline and the pool traits."
+keywords = ["buffer-pool", "slab", "io-uring", "thread-per-core", "no-std"]
+categories = ["memory-management", "network-programming", "no-std", "no-std::no-alloc"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[features]
+default = ["std"]
+alloc = ["dep:zeroize", "zeroize?/alloc"]
+std = ["dep:zeroize", "zeroize?/std", "thiserror/std"]
+
+[dependencies]
+thiserror = { version = "2", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, optional = true }
+
+[dev-dependencies]
+proptest = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+single_use_lifetimes = "warn"
+# Every `unsafe` operation sits in an `unsafe` block of its own, even inside an
+# `unsafe fn`, and every block states its proof (`[lints.clippy]` below).
+unsafe_op_in_unsafe_fn = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = [
+  # Test-only defects in the heap capsule, which CI's memory gates must each
+  # report (`tests/canary.rs`). Unset in every shipped build.
+  'cfg(memslab_canary_overread)',
+  'cfg(memslab_canary_uninit)',
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# Two unpublished members: `no-panic-shims/`, the `#[no_panic]` shims that CI's
+# `no-panic` job links in release, and `bench/`, the bench harness. Members, so
+# `cargo fmt --all` formats them and they share the lock file and the target
+# directory. A command at the root without `-p` or `--workspace` still selects
+# memslab alone, and `cargo package` leaves the members' directories out of
+# memslab's archive.
+[workspace]
+members = ["no-panic-shims", "bench"]
