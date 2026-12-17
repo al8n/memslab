@@ -1,0 +1,25 @@
+[package]
+name = "memslab-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+memslab = { path = ".." }
+
+# One binary per target; `cargo fuzz list` reads them from here, and so does
+# `ci/unsafe_check.py`'s fuzz rule.
+
+[[bin]]
+name = "heap_ops"
+path = "fuzz_targets/heap_ops.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: a workspace of its own, so no build of memslab compiles it.
+[workspace]
