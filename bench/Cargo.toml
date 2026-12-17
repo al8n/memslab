@@ -1,0 +1,31 @@
+[package]
+name = "memslab-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "memslab's bench harness: the subject adapters and the B0, B1 and B3 workloads. Never published."
+
+# The library holds the adapters and the workloads; every bench is an explicit
+# target below. No libtest bench harness, so `cargo bench` passes criterion's
+# own flags (`--quick`) through without the harness refusing them.
+[lib]
+bench = false
+
+[dependencies]
+memslab = { path = "..", features = ["std"] }
+hdrhistogram = { version = "7", default-features = false }
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "b0_micro"
+harness = false
+
+[[bench]]
+name = "b1_small_post"
+harness = false
+
+[[bench]]
+name = "b3_idle_active"
+harness = false
