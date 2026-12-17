@@ -1,0 +1,695 @@
+# The `name`, `on`, `env` and `concurrency` block is borrowed from al8n/memspan,
+# `.github/workflows/ci.yml` lines 1-46 at `e793502` (main; identical at
+# `8e9275f`). memslab dropped the `**.md` and `**.txt` path ignores: the README
+# is the crate's documentation and holds its doctest, and the unsafe allowlist
+# is a `.txt`. The jobs below are memslab's own,
+# shaped on memspan's: `rustfmt` is copied; `clippy`, `build` and `test` install
+# cargo-hack through taiki-e/install-action, cache on `Cargo.toml` (the crate
+# commits no `Cargo.lock`), and `test` checks each run with `ci/require_tests.sh`.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README'
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+  pull_request:
+    paths-ignore:
+      - 'README'
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+  workflow_dispatch:
+  schedule:
+    - cron: "0 1 1 * *"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
+  #
+  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
+  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
+  # it, because a run queued into a group that already holds one in progress cancels
+  # whichever run was PENDING there regardless of that setting.
+  #
+  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
+  # painty. One identical block across every workflow in every repo -- the recorded failure
+  # mode is a fix landing in one file and dying there. The unused name costs nothing.
+  #
+  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
+  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  # Check formatting (platform-independent, one OS is enough)
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup update stable && rustup default stable && rustup component add rustfmt
+    - name: Check formatting
+      run: cargo fmt --all -- --check
+
+  # Lints every feature combination, tests and all. `--all-targets` is
+  # load-bearing: without it the matrix lints the library only. `-D warnings` is
+  # repeated at the call site, so the gate's intent is legible where the gate is.
+  clippy:
+    name: clippy
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-clippy-
+    - name: Install Rust
+      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
+      run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-hack
+    - name: Apply clippy lints
+      run: cargo hack clippy --feature-powerset --no-deps --all-targets -- -D warnings
+
+  # Builds the library in every feature combination: `std` and `alloc` are
+  # independent tiers, so the powerset reaches `alloc` without `std`.
+  build:
+    name: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-build-
+    - name: Install Rust
+      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
+      run: rustup update stable --no-self-update && rustup default stable
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-hack
+    - name: Run build
+      run: cargo hack build --feature-powerset
+
+  # One run per tier. Each log goes through `ci/require_tests.sh`, which fails a
+  # test binary that ran no test: a run over zero tests exits 0, and a suite
+  # whose cfg left it empty would otherwise pass over nothing.
+  test:
+    name: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-test-
+    - name: Install Rust
+      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
+      run: rustup update stable --no-self-update && rustup default stable
+    - name: tests, core
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --no-default-features --lib 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+    - name: tests, alloc
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --no-default-features --features alloc --tests 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+    - name: tests, std
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --tests 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+    - name: tests, all
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --all-features --tests 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+    - name: doctests
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --all-features --doc 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+
+  # The `std` and `alloc` tiers must build where there is no operating system.
+  # Both targets are 32-bit, and thumbv6m has no atomic compare-and-swap, so a
+  # tier that leaned on either would fail here first.
+  bare-metal:
+    name: bare-metal-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - thumbv6m-none-eabi
+          - thumbv7em-none-eabihf
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: cargo build --lib --no-default-features --target ${{ matrix.target }}
+        run: cargo build --lib --no-default-features --target ${{ matrix.target }}
+      - name: cargo build --lib --no-default-features --features alloc --target ${{ matrix.target }}
+        run: cargo build --lib --no-default-features --features alloc --target ${{ matrix.target }}
+
+  # The oldest toolchain the crate promises, `rust-version` in `Cargo.toml`.
+  # Every other job builds with stable or nightly, so nothing else would notice a
+  # newer API or syntax reaching the library. The version is read from the
+  # manifest, so the job cannot drift from the promise.
+  #
+  # Only the library is built, with every feature and with none. Tests and
+  # benches are not part of the promise: their dev-dependencies may need a newer
+  # toolchain.
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain `rust-version` names
+        shell: bash
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          echo "rust-version: $msrv"
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+      - name: cargo +${{ env.MSRV }} build --lib --all-features
+        run: cargo +"$MSRV" build --lib --all-features
+      - name: cargo +${{ env.MSRV }} build --lib --no-default-features
+        run: cargo +"$MSRV" build --lib --no-default-features
+
+  # Two doc builds, and they are the only rustdoc-lint gates. The first is what a
+  # reader builds; the second is docs.rs's, with `--cfg docsrs` on nightly, which
+  # is where the `doc_cfg` attributes compile.
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup toolchain install nightly --profile minimal --no-self-update
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --no-deps --all-features
+      - name: cargo +nightly doc, with --cfg docsrs
+        env:
+          RUSTDOCFLAGS: -Dwarnings --cfg docsrs
+        run: cargo +nightly doc --no-deps --all-features
+
+  # Where `unsafe` may be written: `unsafe_code` is lowered only on the modules
+  # `ci/unsafe_allowlist.txt` lists, and the crate root holds the lints that make
+  # every `unsafe` block state its proof. The checker reads the source and
+  # compiles nothing. Its selftest runs first, so a reader that stopped biting
+  # fails here rather than passing the live check.
+  unsafe-check:
+    name: unsafe-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: python3 ci/unsafe_check.py --selftest
+        run: python3 ci/unsafe_check.py --selftest
+      - name: python3 ci/unsafe_check.py
+        run: python3 ci/unsafe_check.py
+
+  # miri over every unit and integration test and the doctests, with strict
+  # provenance and symbolic alignment checks (`ci/miri_sb.sh`, `ci/miri_tb.sh`).
+  # The targets: x86_64; i686, for 32-bit `usize` bounds; and s390x, which is
+  # big-endian. `PROPTEST_CASES` cuts the property tests down to a size the
+  # interpreter runs in minutes.
+  #
+  # The x86_64 leg then runs each canary of `tests/canary.rs` under its cfg,
+  # with the same miri flags as the run before it, and requires miri to report
+  # it as Undefined Behavior.
+  miri-sb:
+    name: miri-sb-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-gnu
+          - s390x-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PROPTEST_CASES: 16
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-miri-sb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-miri-sb-${{ matrix.target }}-
+      - name: Miri, Stacked Borrows
+        run: bash ci/miri_sb.sh "${{ matrix.target }}"
+      # miri refuses the canary's 257-byte slice as it is built, before any
+      # read: `constructing invalid value of type &[u8]: encountered a
+      # dangling reference (going beyond the bounds of its allocation)`, under
+      # both borrow models.
+      - name: The over-read canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under miri"
+          'Undefined Behavior' 'going beyond the bounds of its allocation'
+          -- cargo miri test --target ${{ matrix.target }} --test canary full_window_checksum
+      # The fold reads the ninth byte, which nothing wrote: `reading memory at
+      # ALLOC[0x8..0x9], but memory is uninitialized at [0x8..0x9], and this
+      # operation requires initialized memory`, under both borrow models.
+      - name: The uninit canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the uninit canary under miri"
+          'Undefined Behavior' 'but memory is uninitialized'
+          -- cargo miri test --target ${{ matrix.target }} --test canary committed_bytes_branch
+
+  # The same as `miri-sb`, under Tree Borrows.
+  miri-tb:
+    name: miri-tb-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-gnu
+          - s390x-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PROPTEST_CASES: 16
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-miri-tb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-miri-tb-${{ matrix.target }}-
+      - name: Miri, Tree Borrows
+        run: bash ci/miri_tb.sh "${{ matrix.target }}"
+      # miri refuses the canary's 257-byte slice as it is built, before any
+      # read: `constructing invalid value of type &[u8]: encountered a
+      # dangling reference (going beyond the bounds of its allocation)`, under
+      # both borrow models.
+      - name: The over-read canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under miri"
+          'Undefined Behavior' 'going beyond the bounds of its allocation'
+          -- cargo miri test --target ${{ matrix.target }} --test canary full_window_checksum
+      # The fold reads the ninth byte, which nothing wrote: `reading memory at
+      # ALLOC[0x8..0x9], but memory is uninitialized at [0x8..0x9], and this
+      # operation requires initialized memory`, under both borrow models.
+      - name: The uninit canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the uninit canary under miri"
+          'Undefined Behavior' 'but memory is uninitialized'
+          -- cargo miri test --target ${{ matrix.target }} --test canary committed_bytes_branch
+
+  # ASan, with leak detection, LSan and MSan over every test binary
+  # (`ci/sanitizer.sh`), then each canary under the sanitizer that must report
+  # it. `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
+  # not be built with a sanitizer.
+  sanitizer:
+    name: sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-sanitizer-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-sanitizer-
+      - name: Install Rust nightly, with rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
+          rustup default nightly
+      - name: ASan, LSan and MSan
+        run: bash ci/sanitizer.sh
+      # compiler-rt names an access in a heap block's right redzone
+      # `heap-buffer-overflow`, and prints it as `READ of size 1`.
+      - name: The over-read canary under ASan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_canary_overread
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under ASan"
+          'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary full_window_checksum
+      - name: The uninit canary under MSan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_canary_uninit
+        run: >-
+          bash ci/must_fail.sh "the uninit canary under MSan"
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary committed_bytes_branch
+
+  # memcheck over the release test binaries, which are the optimised code a
+  # caller ships. cargo runs each test binary through the runner it is given for
+  # the target triple. `--error-exitcode=1` turns a report into a failure; with
+  # `--leak-check=full --errors-for-leak-kinds=definite`, a definite leak is an
+  # error, and a possible one is reported but is not.
+  valgrind:
+    name: valgrind
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PROPTEST_CASES: 32
+      MEMCHECK: >-
+        valgrind --tool=memcheck --error-exitcode=1 --leak-check=full
+        --errors-for-leak-kinds=definite --track-origins=yes
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-valgrind-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-valgrind-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      - name: Every release test binary under memcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # The over-read reads the byte at offset 256 of a 256-byte block, which
+      # memcheck reports as `Invalid read of size 1` at an address `0 bytes
+      # after a block of size 256 alloc'd`.
+      - name: The over-read canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the over-read canary under memcheck" \
+            'Invalid read of size 1' '0 bytes after a block of size 256' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary full_window_checksum
+      - name: The uninit canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the uninit canary under memcheck" \
+            'Conditional jump or move depends on uninitialised value(s)' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary committed_bytes_branch
+
+  # The cargo-fuzz targets in `fuzz/`: `heap_ops` drives `HeapBufPool` and
+  # `HeapLease` against a model. cargo-fuzz builds under AddressSanitizer, so a
+  # read past a lease's buffer stops the run. Each target runs for a bounded
+  # budget of 60 seconds or a million runs. `ci/unsafe_check.py`'s fuzz rule
+  # requires this job to run `cargo fuzz run` from `fuzz/`.
+  #
+  # The target is pinned to gnu: recent cargo-fuzz defaults to musl on Linux,
+  # where ASan does not work with the statically linked libc.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Install Rust nightly
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup override set nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Every fuzz target, for its budget
+        working-directory: fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets="$(cargo fuzz list)"
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list printed no target"
+            exit 1
+          fi
+          for target in $targets; do
+            echo "::group::$target"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+              -max_total_time=60 -runs=1000000
+            echo "::endgroup::"
+          done
+      # The seed is `heap_ops`'s canary input: no wipe, `checkout(256)`, then
+      # an extend of 256 bytes, which fills the window, so the first input the
+      # target runs reaches the over-read.
+      - name: The over-read canary under cargo-fuzz (MUST FAIL)
+        working-directory: fuzz
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+        run: |
+          seed="$RUNNER_TEMP/canary-seed"
+          mkdir -p "$seed"
+          printf '\x00\x00\x00\x01\x01\x00\x01' > "$seed/input"
+          bash ../ci/must_fail.sh "the over-read canary under cargo-fuzz" \
+            'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
+            -- cargo fuzz run heap_ops "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
+      - name: Upload the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  # The link-time half of the panic-freedom contract. `no-panic-shims/` wraps
+  # each `HeapBufPool` and `HeapLease` operation in a `#[no_panic]` shim, and
+  # feeds every shim its arguments through `black_box`. A shim that keeps a
+  # panic edge after optimization refers to a symbol nothing defines, so the
+  # release link fails and names the shim. The proof rests on LLVM inferring
+  # `nounwind` for its copy of each `#[inline]` method and of each generic it
+  # reaches; it is linked with the release profile's own LTO and with fat LTO.
+  #
+  # A clean link says nothing about a shim the linker never saw: one never
+  # called, folded to a constant, or deleted as dead passes with an empty
+  # proof. So `ci/no_panic_shims.py` also runs the binary and requires each
+  # shim it lists as a defined function in its symbol table, and the `lie`
+  # feature adds a shim that does panic, whose link must fail, naming it, in
+  # each LTO shape.
+  #
+  # Borrowed from al8n/memspan's `no-panic` job (`.github/workflows/ci.yml` at
+  # `e793502`). Every step after the self-test runs whatever the step before it
+  # did, so a red link in one LTO shape does not hide the others.
+  no-panic:
+    name: no-panic (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-no-panic-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-no-panic-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      # Before anything is built, so a symbol check that cannot fail is caught
+      # even on a run where every shim links.
+      - name: Prove the symbol check bites
+        run: python3 ci/no_panic_shims.py --selftest
+      - name: Every shim links, runs and is a defined function (release)
+        if: ${{ !cancelled() }}
+        run: python3 ci/no_panic_shims.py
+      - name: Every shim links, runs and is a defined function (release, fat LTO)
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: python3 ci/no_panic_shims.py
+      # Checked for its reason, not its exit code: a typo or an unrelated broken
+      # build fails too, and proves nothing.
+      - name: The lie shim does not link (release) (MUST FAIL)
+        if: ${{ !cancelled() }}
+        run: >-
+          bash ci/must_fail.sh "the lie shim's release link"
+          'ERROR[no-panic]: detected panic in function `shim_lie`'
+          -- cargo build --release -p no-panic-shims --features lie
+      - name: The lie shim does not link (release, fat LTO) (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: >-
+          bash ci/must_fail.sh "the lie shim's fat-LTO release link"
+          'ERROR[no-panic]: detected panic in function `shim_lie`'
+          -- cargo build --release -p no-panic-shims --features lie
+
+  # The bench crate compiles, lints clean, and runs one quick pass of each
+  # bench. Timings belong to the owner's rig, not to a shared runner.
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-bench-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-bench-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: cargo clippy -p memslab-bench --all-targets -- -D warnings
+        run: cargo clippy -p memslab-bench --all-targets -- -D warnings
+      - name: cargo bench -p memslab-bench --no-run
+        run: cargo bench -p memslab-bench --no-run
+      - name: b0_micro, one quick pass
+        run: cargo bench -p memslab-bench --bench b0_micro -- --quick
+      - name: b1_small_post, one quick pass
+        run: cargo bench -p memslab-bench --bench b1_small_post -- --quick
+      - name: b3_idle_active, one quick pass
+        run: cargo bench -p memslab-bench --bench b3_idle_active -- --quick
+
+  # What crates.io would receive: the file list, which `include` in
+  # `Cargo.toml` decides, then a dry-run publish, which builds the packaged
+  # crate on its own.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo package --list
+        run: cargo package --list
+      - name: cargo publish --dry-run
+        run: cargo publish --dry-run

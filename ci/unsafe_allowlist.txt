@@ -1,0 +1,15 @@
+# The modules on which `unsafe_code` may be lowered: one module path per line,
+# written `a::b` from the crate root, with no leading `crate::`. `#` starts a
+# comment.
+#
+# `ci/unsafe_check.py` reads this list. An attribute that lowers `unsafe_code`
+# on a module missing from it fails the check, and so does an entry that no
+# attribute uses. A module joins the list in the change that brings its
+# `unsafe`, which is where its capsule is argued (design §4).
+
+# Declares `unsafe fn commit`, and holds the commit predicate `commit_ok`.
+traits
+
+# `Vec::set_len` behind `commit` and behind the commit predicate (U10), and the
+# `commit` implementations (U11).
+heap

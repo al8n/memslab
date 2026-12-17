@@ -1,0 +1,105 @@
+# Adapted from al8n/memspan, `.github/workflows/coverage.yml` at `e793502`
+# (main). memslab changed:
+#
+# - one Linux job over its four feature tiers, merged into one report, in place
+#   of memspan's matrix of SIMD tiers and its separate upload job;
+# - the ignore regex: memslab's bench, fuzz and no-panic crates, and its tests;
+# - the upload, skipped rather than failed while the `CODECOV_TOKEN` secret is
+#   unset: coverage is not a correctness gate.
+name: coverage
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
+  #
+  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
+  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
+  # it, because a run queued into a group that already holds one in progress cancels
+  # whichever run was PENDING there regardless of that setting.
+  #
+  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
+  # painty. One identical block across every workflow in every repo -- the recorded failure
+  # mode is a fix landing in one file and dying there. The unused name costs nothing.
+  #
+  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
+  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.CODECOV_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust and llvm-tools-preview
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add llvm-tools-preview
+
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-coverage-
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      # The tiers of the `test` job in `ci.yml`, each adding to one profile,
+      # then one report over all of them.
+      - name: Coverage over the feature tiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --no-default-features --lib
+          cargo llvm-cov --no-report --no-default-features --features alloc --tests
+          cargo llvm-cov --no-report --tests
+          cargo llvm-cov --no-report --all-features --tests
+          mkdir -p coverage
+          cargo llvm-cov report \
+            --ignore-filename-regex '(bench/|fuzz/|no-panic-shims/|tests/)' \
+            --cobertura \
+            --output-path coverage/cobertura.xml
+
+      - name: Upload to Codecov
+        if: env.HAS_TOKEN == 'true'
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/cobertura.xml
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
