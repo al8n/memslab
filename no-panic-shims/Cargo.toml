@@ -1,0 +1,20 @@
+# Adapted from al8n/memspan, `no-panic-shims/Cargo.toml` at `e793502` (main;
+# identical at `7485974`, the head of the branch that merged as it). memslab
+# changed the description and the dependency on the library.
+[package]
+name = "no-panic-shims"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Link-time proof that memslab's heap capsule has no panic path. Never published."
+
+[features]
+# MUST-FAIL by design: adds `shim_lie`, a shim with a reachable panic, so a
+# release build has to fail to LINK, naming it. It is the check that the other
+# shims' proof is not vacuous; CI's `no-panic` job requires the failure. In a
+# debug build the guard is off, and this builds and runs like any other shim.
+lie = []
+
+[dependencies]
+memslab = { path = "..", default-features = false, features = ["std"] }
+no-panic = "0.1"

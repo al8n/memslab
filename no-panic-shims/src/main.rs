@@ -1,0 +1,549 @@
+//! The link-time half of memslab's panic-freedom contract, for the heap
+//! capsule.
+//!
+//! Adapted from al8n/memspan, `no-panic-shims/src/main.rs` at `e793502`
+//! (main; identical at `7485974`). The `shim!` macro and the `lie` shim are
+//! memspan's; the shims, the checks in `main` and this text are memslab's.
+//!
+//! Each `HeapBufPool` and `HeapLease` operation a caller reaches is wrapped
+//! below in a `#[no_panic]` shim: once as the inherent method, and once more
+//! through the `BufPool` or `BufLease` method that forwards to it, where there
+//! is one. A shim whose body still holds a panic edge after optimization
+//! refers to a symbol nothing defines, so the release build of this binary
+//! fails to link, and the error names the shim. Every shim takes its arguments
+//! through `black_box`, so the optimizer knows none of them, and every refusal
+//! path stays in the shim.
+//!
+//! A link proves something only about the shims the linker was handed, so:
+//!
+//! - every shim is called, by `call_every_shim`: one that is not is dead code,
+//!   which `-Dwarnings` refuses;
+//! - every shim is `#[inline(never)]` and returns its answer through
+//!   `black_box`, so it stays a function of its own that the optimizer cannot
+//!   delete, and `ci/no_panic_shims.py` finds each one by name in the symbol
+//!   table;
+//! - the `lie` feature adds `shim_lie`, which does panic, and CI requires that
+//!   build to fail to link naming it.
+//!
+//! In a debug build the attribute is off, because unoptimized code keeps panic
+//! edges the optimizer removes, and the binary only runs the shims. Run as CI
+//! does, once per LTO shape:
+//!
+//! ```text
+//! python3 ci/no_panic_shims.py
+//! CARGO_PROFILE_RELEASE_LTO=fat python3 ci/no_panic_shims.py
+//! ```
+
+use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
+
+use memslab::{BufLease, BufPool, DEFAULT_MAX_HEAP_LEN, HeapBufPool, HeapLease};
+
+/// One shim: `#[no_panic]` in a release build, never inlined, and its answer
+/// through `black_box`, so the call to it cannot be deleted.
+macro_rules! shim {
+  ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+    $(#[$meta])*
+    #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
+    #[inline(never)]
+    fn $name($($arg: $ty),*) -> $ret {
+      // The shim's own name, through `black_box`: no two shims compile to the
+      // same code, so LLVM merges none of them away and each keeps its symbol.
+      ::std::hint::black_box(::core::stringify!($name));
+      ::std::hint::black_box($body)
+    }
+  };
+}
+
+/// Declares the shims, and `SHIMS`, their names: a shim cannot be declared
+/// and left out of the list the symbol check reads.
+macro_rules! shims {
+  ($($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block)*) => {
+    $(
+      shim! {
+        $(#[$meta])*
+        fn $name($($arg: $ty),*) -> $ret $body
+      }
+    )*
+
+    /// Every shim's name, in declaration order.
+    const SHIMS: &[&str] = &[$(::core::stringify!($name)),*];
+  };
+}
+
+/// The bytes a shim copies into a lease: more than any one write it makes.
+static FILL: [u8; 4096] = [0xA5; 4096];
+
+/// Copies `min(n, spare.len(), FILL.len())` bytes of `FILL` into the front of
+/// `spare`, and returns them, initialized.
+#[inline]
+fn fill_prefix(spare: &mut [MaybeUninit<u8>], n: usize) -> &mut [u8] {
+  let k = n.min(spare.len()).min(FILL.len());
+  match (spare.get_mut(..k), FILL.get(..k)) {
+    (Some(prefix), Some(src)) => prefix.write_copy_of_slice(src),
+    _ => &mut [],
+  }
+}
+
+shims! {
+  /// A checkout, whose lease drops at once: its capacity, or 0 when the
+  /// checkout is refused.
+  fn shim_heap_checkout(pool: &HeapBufPool, min_len: usize) -> usize {
+    match pool.checkout(min_len) {
+      Ok(lease) => lease.capacity(),
+      Err(_) => 0,
+    }
+  }
+
+  /// A lease's return: its drop, which wipes when its pool asks for that.
+  fn shim_heap_return(lease: HeapLease) -> usize {
+    let len = lease.len();
+    drop(lease);
+    len
+  }
+
+  /// `min(n, spare_len)` bytes written into the spare, then `commit`:
+  /// whether the commit succeeded.
+  fn shim_heap_commit(lease: &mut HeapLease, n: usize) -> bool {
+    let written = fill_prefix(lease.spare_mut(), n).len();
+    // SAFETY: `fill_prefix` initialized the first `written` bytes of the
+    // spare.
+    unsafe { lease.commit(written) }.is_ok()
+  }
+
+  /// `fill_with`, whose closure copies `min(n, spare_len)` bytes into the
+  /// spare and returns them: the count appended, or 0 on a refusal.
+  fn shim_heap_fill_with(lease: &mut HeapLease, n: usize) -> usize {
+    lease
+      .fill_with(|spare| Ok::<_, ()>(fill_prefix(spare, n)))
+      .unwrap_or(0)
+  }
+
+  /// `extend_from_slice`: whether `src` fit.
+  fn shim_heap_extend(lease: &mut HeapLease, src: &[u8]) -> bool {
+    lease.extend_from_slice(src).is_ok()
+  }
+
+  /// `consume`: whether `n` was within the data.
+  fn shim_heap_consume(lease: &mut HeapLease, n: usize) -> bool {
+    lease.consume(n).is_ok()
+  }
+
+  /// `compact`: the spare it leaves.
+  fn shim_heap_compact(lease: &mut HeapLease) -> usize {
+    lease.compact();
+    lease.spare_len()
+  }
+
+  /// `relocate`, whose resulting lease drops at once: the capacity of the
+  /// lease it returned, or of the one its refusal handed back.
+  fn shim_heap_relocate(lease: HeapLease, min_len: usize) -> usize {
+    match lease.relocate(min_len) {
+      Ok(moved) => moved.capacity(),
+      Err(refused) => refused.into_lease().capacity(),
+    }
+  }
+
+  /// `into_vec`, whose `Vec` drops at once: its length.
+  fn shim_heap_into_vec(lease: HeapLease) -> usize {
+    lease.into_vec().len()
+  }
+
+  /// `data`: its length.
+  fn shim_heap_data(lease: &HeapLease) -> usize {
+    lease.data().len()
+  }
+
+  /// `data_mut`, which writes its first byte: its length.
+  fn shim_heap_data_mut(lease: &mut HeapLease) -> usize {
+    let data = lease.data_mut();
+    if let Some(first) = data.first_mut() {
+      *first = 0x77;
+    }
+    data.len()
+  }
+
+  /// `clear`: the spare it leaves.
+  fn shim_heap_clear(lease: &mut HeapLease) -> usize {
+    lease.clear();
+    lease.spare_len()
+  }
+
+  /// `is_empty`.
+  fn shim_heap_is_empty(lease: &HeapLease) -> bool {
+    lease.is_empty()
+  }
+
+  /// `capacity`.
+  fn shim_heap_capacity(lease: &HeapLease) -> usize {
+    lease.capacity()
+  }
+
+  /// `len`.
+  fn shim_heap_len(lease: &HeapLease) -> usize {
+    lease.len()
+  }
+
+  /// `spare_len`.
+  fn shim_heap_spare_len(lease: &HeapLease) -> usize {
+    lease.spare_len()
+  }
+
+  /// `spare_mut`: its length.
+  fn shim_heap_spare_mut(lease: &mut HeapLease) -> usize {
+    lease.spare_mut().len()
+  }
+
+  /// `BufPool::checkout`, whose lease drops at once: its capacity, or 0 when
+  /// the checkout is refused.
+  fn shim_trait_checkout(pool: &HeapBufPool, min_len: usize) -> usize {
+    match BufPool::checkout(pool, min_len) {
+      Ok(lease) => BufLease::capacity(&lease),
+      Err(_) => 0,
+    }
+  }
+
+  /// `BufLease::capacity`.
+  fn shim_trait_capacity(lease: &HeapLease) -> usize {
+    BufLease::capacity(lease)
+  }
+
+  /// `BufLease::len`.
+  fn shim_trait_len(lease: &HeapLease) -> usize {
+    BufLease::len(lease)
+  }
+
+  /// `BufLease::is_empty`.
+  fn shim_trait_is_empty(lease: &HeapLease) -> bool {
+    BufLease::is_empty(lease)
+  }
+
+  /// `BufLease::spare_len`.
+  fn shim_trait_spare_len(lease: &HeapLease) -> usize {
+    BufLease::spare_len(lease)
+  }
+
+  /// `BufLease::data`: its length.
+  fn shim_trait_data(lease: &HeapLease) -> usize {
+    BufLease::data(lease).len()
+  }
+
+  /// `BufLease::data_mut`, which writes its first byte: its length.
+  fn shim_trait_data_mut(lease: &mut HeapLease) -> usize {
+    let data = BufLease::data_mut(lease);
+    if let Some(first) = data.first_mut() {
+      *first = 0x77;
+    }
+    data.len()
+  }
+
+  /// `BufLease::spare_mut`: its length.
+  fn shim_trait_spare_mut(lease: &mut HeapLease) -> usize {
+    BufLease::spare_mut(lease).len()
+  }
+
+  /// `min(n, spare_len)` bytes written through `BufLease::spare_mut`, then
+  /// `BufLease::commit`: whether the commit succeeded.
+  fn shim_trait_commit(lease: &mut HeapLease, n: usize) -> bool {
+    let written = fill_prefix(BufLease::spare_mut(lease), n).len();
+    // SAFETY: `fill_prefix` initialized the first `written` bytes of the
+    // spare.
+    unsafe { BufLease::commit(lease, written) }.is_ok()
+  }
+
+  /// `BufLease::fill_with` over `fill_prefix`: the count appended, or 0 on a
+  /// refusal.
+  fn shim_trait_fill_with(lease: &mut HeapLease, n: usize) -> usize {
+    BufLease::fill_with(lease, |spare| Ok::<_, ()>(fill_prefix(spare, n))).unwrap_or(0)
+  }
+
+  /// `BufLease::extend_from_slice`: whether `src` fit.
+  fn shim_trait_extend(lease: &mut HeapLease, src: &[u8]) -> bool {
+    BufLease::extend_from_slice(lease, src).is_ok()
+  }
+
+  /// `BufLease::consume`: whether `n` was within the data.
+  fn shim_trait_consume(lease: &mut HeapLease, n: usize) -> bool {
+    BufLease::consume(lease, n).is_ok()
+  }
+
+  /// `BufLease::compact`: the spare it leaves.
+  fn shim_trait_compact(lease: &mut HeapLease) -> usize {
+    BufLease::compact(lease);
+    BufLease::spare_len(lease)
+  }
+
+  /// `BufLease::clear`: the spare it leaves.
+  fn shim_trait_clear(lease: &mut HeapLease) -> usize {
+    BufLease::clear(lease);
+    BufLease::spare_len(lease)
+  }
+
+  /// `BufLease::relocate`, whose resulting lease drops at once: the capacity
+  /// of the lease it returned, or of the one its refusal handed back.
+  fn shim_trait_relocate(lease: HeapLease, min_len: usize) -> usize {
+    match BufLease::relocate(lease, min_len) {
+      Ok(moved) => BufLease::capacity(&moved),
+      Err(refused) => BufLease::capacity(&refused.into_lease()),
+    }
+  }
+}
+
+#[cfg(feature = "lie")]
+shim! {
+  /// MUST NOT LINK in a release build: indexing a slice whose length the
+  /// optimizer cannot see keeps the bounds check's panic edge. It is fed like
+  /// every real shim, so a build that lets it link proves nothing about them.
+  fn shim_lie(input: &[u8]) -> u8 {
+    input[0]
+  }
+}
+
+/// A lease from `pool` whose data is `len` bytes.
+fn lease_of(pool: &HeapBufPool, len: usize) -> HeapLease {
+  let mut lease = pool
+    .checkout(len)
+    .expect("the checkout is within the limit");
+  lease
+    .extend_from_slice(&vec![0x5A; len])
+    .expect("the data fits the lease it was checked out for");
+  lease
+}
+
+/// Calls every shim once, each argument through `black_box`, on a fresh lease
+/// of `len` bytes of data from `pool` where the shim takes a lease, and with
+/// `n` as its size. Each answer that is not the one its operation must give
+/// goes into `wrong`. Returns the number of calls.
+fn call_every_shim(
+  pool: &HeapBufPool,
+  limit: usize,
+  len: usize,
+  n: usize,
+  wrong: &mut Vec<String>,
+) -> usize {
+  let mut expect = |shim: &str, holds: bool| {
+    if !holds {
+      wrong.push(format!("{shim}: len {len}, n {n}, limit {limit}"));
+    }
+  };
+  // What each operation must answer, whether a shim reaches it directly or
+  // through a trait.
+  let checked_out = |capacity: usize| {
+    if n <= limit {
+      capacity >= n
+    } else {
+      capacity == 0
+    }
+  };
+  // A refusal hands the lease back, and a relocation with the room keeps its
+  // buffer: either way the capacity is unchanged.
+  let relocated = |before: usize, after: usize| {
+    let needed = n.max(len);
+    if needed > limit || needed <= before {
+      after == before
+    } else {
+      after >= needed
+    }
+  };
+  let src = vec![0x33; n];
+
+  let capacity = shim_heap_checkout(black_box(pool), black_box(n));
+  expect("shim_heap_checkout", checked_out(capacity));
+  let capacity = shim_trait_checkout(black_box(pool), black_box(n));
+  expect("shim_trait_checkout", checked_out(capacity));
+
+  let returned = shim_heap_return(black_box(lease_of(pool, len)));
+  expect("shim_heap_return", returned == len);
+
+  let lease = lease_of(pool, len);
+  let (capacity, spare) = (lease.capacity(), lease.spare_len());
+  expect("shim_heap_data", shim_heap_data(black_box(&lease)) == len);
+  expect("shim_trait_data", shim_trait_data(black_box(&lease)) == len);
+  expect(
+    "shim_heap_is_empty",
+    shim_heap_is_empty(black_box(&lease)) == (len == 0),
+  );
+  expect(
+    "shim_trait_is_empty",
+    shim_trait_is_empty(black_box(&lease)) == (len == 0),
+  );
+  expect(
+    "shim_heap_capacity",
+    shim_heap_capacity(black_box(&lease)) == capacity,
+  );
+  expect(
+    "shim_trait_capacity",
+    shim_trait_capacity(black_box(&lease)) == capacity,
+  );
+  expect("shim_heap_len", shim_heap_len(black_box(&lease)) == len);
+  expect("shim_trait_len", shim_trait_len(black_box(&lease)) == len);
+  expect(
+    "shim_heap_spare_len",
+    shim_heap_spare_len(black_box(&lease)) == spare,
+  );
+  expect(
+    "shim_trait_spare_len",
+    shim_trait_spare_len(black_box(&lease)) == spare,
+  );
+
+  let mut lease = lease_of(pool, len);
+  expect(
+    "shim_heap_spare_mut",
+    shim_heap_spare_mut(black_box(&mut lease)) == spare,
+  );
+  expect(
+    "shim_trait_spare_mut",
+    shim_trait_spare_mut(black_box(&mut lease)) == spare,
+  );
+
+  for (shim, data_mut) in [
+    (
+      "shim_heap_data_mut",
+      shim_heap_data_mut as fn(&mut HeapLease) -> usize,
+    ),
+    ("shim_trait_data_mut", shim_trait_data_mut),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let written = data_mut(black_box(&mut lease));
+    expect(
+      shim,
+      written == len && lease.data().first().is_none_or(|&byte| byte == 0x77),
+    );
+  }
+
+  for (shim, commit) in [
+    (
+      "shim_heap_commit",
+      shim_heap_commit as fn(&mut HeapLease, usize) -> bool,
+    ),
+    ("shim_trait_commit", shim_trait_commit),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let written = n.min(spare).min(FILL.len());
+    let committed = commit(black_box(&mut lease), black_box(n));
+    expect(shim, committed && lease.len() == len + written);
+  }
+
+  for (shim, fill_with) in [
+    (
+      "shim_heap_fill_with",
+      shim_heap_fill_with as fn(&mut HeapLease, usize) -> usize,
+    ),
+    ("shim_trait_fill_with", shim_trait_fill_with),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let wanted = n.min(spare).min(FILL.len());
+    let filled = fill_with(black_box(&mut lease), black_box(n));
+    expect(shim, filled == wanted && lease.len() == len + wanted);
+  }
+
+  for (shim, extend) in [
+    (
+      "shim_heap_extend",
+      shim_heap_extend as fn(&mut HeapLease, &[u8]) -> bool,
+    ),
+    ("shim_trait_extend", shim_trait_extend),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let extended = extend(black_box(&mut lease), black_box(&src));
+    expect(shim, extended == (n <= spare));
+  }
+
+  for (shim, consume) in [
+    (
+      "shim_heap_consume",
+      shim_heap_consume as fn(&mut HeapLease, usize) -> bool,
+    ),
+    ("shim_trait_consume", shim_trait_consume),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let consumed = consume(black_box(&mut lease), black_box(n));
+    expect(shim, consumed == (n <= len));
+  }
+
+  for (shim, compact) in [
+    (
+      "shim_heap_compact",
+      shim_heap_compact as fn(&mut HeapLease) -> usize,
+    ),
+    ("shim_trait_compact", shim_trait_compact),
+  ] {
+    let mut lease = lease_of(pool, len);
+    lease.consume(len / 2).expect("half the data is within it");
+    let left = compact(black_box(&mut lease));
+    expect(shim, left == capacity - (len - len / 2));
+  }
+
+  for (shim, clear) in [
+    (
+      "shim_heap_clear",
+      shim_heap_clear as fn(&mut HeapLease) -> usize,
+    ),
+    ("shim_trait_clear", shim_trait_clear),
+  ] {
+    let mut lease = lease_of(pool, len);
+    let left = clear(black_box(&mut lease));
+    expect(shim, left == capacity && lease.is_empty());
+  }
+
+  for (shim, relocate) in [
+    (
+      "shim_heap_relocate",
+      shim_heap_relocate as fn(HeapLease, usize) -> usize,
+    ),
+    ("shim_trait_relocate", shim_trait_relocate),
+  ] {
+    let lease = lease_of(pool, len);
+    let after = relocate(black_box(lease), black_box(n));
+    expect(shim, relocated(capacity, after));
+  }
+
+  let handed_over = shim_heap_into_vec(black_box(lease_of(pool, len)));
+  expect("shim_heap_into_vec", handed_over == len);
+
+  SHIMS.len()
+}
+
+/// With `--list`, prints every shim's name and exits. Otherwise calls every
+/// shim over pools with and without the wipe, at the default limit and at a
+/// small one, over leases of several lengths and over sizes on both sides of
+/// each edge; and fails if any shim answers wrong.
+fn main() -> ExitCode {
+  if std::env::args().nth(1).as_deref() == Some("--list") {
+    for name in SHIMS {
+      println!("{name}");
+    }
+    return ExitCode::SUCCESS;
+  }
+
+  #[cfg(feature = "lie")]
+  black_box(shim_lie(black_box(b"x")));
+
+  let (mut calls, mut wrong) = (0_usize, Vec::new());
+  for zeroize in [false, true] {
+    for max_len in [DEFAULT_MAX_HEAP_LEN, 4096] {
+      let pool = HeapBufPool::new()
+        .with_zeroize_on_return(zeroize)
+        .with_max_len(max_len);
+      let limit = usize::try_from(max_len).expect("a u32 limit fits a usize here");
+      for len in [0, 1, 100, 256, 1000] {
+        for n in [0, 1, 7, 255, 256, 257, 4096, 4097, 5000, 100_000] {
+          calls += call_every_shim(&pool, limit, len, n, &mut wrong);
+        }
+      }
+    }
+  }
+
+  println!(
+    "{} shims, {calls} calls: {} answer(s) wrong",
+    SHIMS.len(),
+    wrong.len()
+  );
+  for line in &wrong {
+    eprintln!("{line}");
+  }
+  if wrong.is_empty() {
+    ExitCode::SUCCESS
+  } else {
+    ExitCode::FAILURE
+  }
+}
