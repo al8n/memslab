@@ -1,0 +1,85 @@
+# Adapted from al8n/memspan, `.github/workflows/loc.yml` at `e793502` (main).
+# memslab changed:
+#
+# - the gist file it writes, `memslab`, which the README's LoC badge reads;
+# - the upload, skipped rather than failed while the `GIST_PAT` secret is
+#   unset: the count is not a correctness gate;
+# - the `concurrency` block, the one every workflow of the house carries,
+#   copied from memspan's `ci.yml` at the same revision.
+name: loc
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'COPYRIGHT'
+      - 'LICENSE*'
+      - '**.md'
+      - '**.txt'
+      - 'art'
+  workflow_dispatch:
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
+  #
+  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
+  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
+  # it, because a run queued into a group that already holds one in progress cancels
+  # whichever run was PENDING there regardless of that setting.
+  #
+  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
+  # painty. One identical block across every workflow in every repo -- the recorded failure
+  # mode is a fix landing in one file and dying there. The unused name costs nothing.
+  #
+  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
+  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  loc:
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.GIST_PAT != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup update stable && rustup default stable
+
+      - name: Install tokeit
+        run: |
+          cargo install tokeit --force
+
+      - name: Count total lines of code
+        run: |
+          tokeit --lang rust
+
+      - name: Upload total loc to GitHub Gist
+        if: env.HAS_TOKEN == 'true'
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GIST_PAT }}
+          script: |
+            const fs = require('fs');
+            const output = fs.readFileSync('tokeit.json', 'utf8');
+            const gistId = '327b2a8aef9003246e45c6e47fe63937';
+            await github.rest.gists.update({
+              gist_id: gistId,
+              files: {
+                "memslab": {
+                  content: output
+                }
+              }
+            });
