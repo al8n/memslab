@@ -38,6 +38,22 @@ pub const MIN_POOLED_LEN: usize = 256;
 /// The default bound on a single heap allocation, in bytes: 16 MiB.
 pub const DEFAULT_MAX_HEAP_LEN: u32 = 16 << 20;
 
+/// The default slot alignment, and the least a pool may set, in bytes.
+///
+/// A pool may raise its slot alignment to any larger power of two, for
+/// example a direct-I/O alignment. Every slot size is a multiple of it, and
+/// every slot starts on it. A heap-backed lease, which a pool's
+/// [`HeapFallback`] hands out, is aligned for a `Vec<u8>` only.
+pub const DEFAULT_SLOT_ALIGN: usize = 4096;
+
+/// The most size classes one pool has.
+pub const MAX_CLASSES: usize = 8;
+
+/// The most slots one size class has: the largest provided-buffer ring that
+/// io_uring accepts.
+pub const MAX_SLOTS: u16 = 32_768;
+
+mod config;
 mod error;
 
 // A capsule (design §4): it declares `unsafe fn commit`, and holds the commit
@@ -51,12 +67,29 @@ mod traits;
 #[allow(unsafe_code)]
 mod heap;
 
+// The slab pool. Its capsules are its child modules `arena` and `lease`.
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod slab;
+
+// A capsule (design §4), under CI's ASan cfg only: the poison calls (U12).
+#[cfg(all(memslab_asan_poison, any(feature = "std", feature = "alloc")))]
+#[allow(unsafe_code)]
+mod sanitize;
+
+pub use config::{ClassSpec, HeapFallback, PoolConfig, ResolvedConfig, SizeClass, SlotId};
 pub use error::{
-  AllocFailed, CheckoutError, FillError, LeaseError, NoSpace, Oversize, RelocateError, Underflow,
+  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
+  Oversize, RelocateError, TooManyClasses, Underflow,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use heap::{HeapBufPool, HeapLease};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[doc(hidden)]
+pub use slab::__build_arenas_and_drop;
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use slab::{ClassStats, LocalSlabPool, SlabLease};
 pub use traits::{BufLease, BufPool};
 
 #[cfg(test)]

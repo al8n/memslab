@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+use crate::{DEFAULT_SLOT_ALIGN, MAX_CLASSES, MAX_SLOTS, SizeClass};
+
 /// Why a checkout, or the allocation a relocation needs, was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -10,9 +12,81 @@ pub enum CheckoutError {
   /// The request is above the pool's limit on one allocation.
   #[error("requested {} bytes, above the limit of {}", .0.requested(), .0.limit())]
   Oversize(Oversize),
+  /// The class has no free slot, and the pool's fallback refuses the heap.
+  #[error("size class {} has no free slot", .0.index())]
+  Exhausted(SizeClass),
+  /// The pool has no class with this index.
+  #[error("the pool has no size class {}", .0.index())]
+  NoSuchClass(SizeClass),
   /// The allocator refused the buffer.
   #[error("the allocator refused {} bytes", .0.bytes())]
   Alloc(AllocFailed),
+}
+
+/// Why a pool configuration was refused.
+///
+/// Every check runs when the configuration is resolved, on any thread. Only
+/// [`Alloc`](Self::Alloc), the allocation of an arena, waits for the pool to
+/// be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildError {
+  /// The configuration resolves to no size class: an empty explicit list.
+  #[error("the configuration resolves to no size class")]
+  NoClasses,
+  /// The explicit list holds more than [`MAX_CLASSES`] classes.
+  #[error("{} size classes, above the limit of {}", .0.given(), MAX_CLASSES)]
+  TooManyClasses(TooManyClasses),
+  /// The slot alignment is not a power of two of at least
+  /// [`DEFAULT_SLOT_ALIGN`].
+  #[error(
+    "slot alignment {} is not a power of two of at least {}",
+    .0.align(),
+    DEFAULT_SLOT_ALIGN
+  )]
+  SlotAlign(BadAlign),
+  /// An exact slot size of 0, or a minimum whose rounding up to the slot
+  /// alignment passes `u32::MAX`.
+  #[error(
+    "class {}: slot size {} is zero, or rounds up past u32::MAX",
+    .0.position(),
+    .0.slot_size()
+  )]
+  SlotSize(ClassFault),
+  /// An exact slot size that is not a multiple of the slot alignment.
+  #[error(
+    "class {}: slot size {} is not a multiple of the slot alignment",
+    .0.position(),
+    .0.slot_size()
+  )]
+  SlotNotAligned(ClassFault),
+  /// A slot count of 0, or above [`MAX_SLOTS`], alone or after a merge.
+  #[error("class {}: {} slots, outside 1 to {}", .0.position(), .0.slots(), MAX_SLOTS)]
+  SlotCount(ClassFault),
+  /// A slot size that is not strictly above the class before it, once
+  /// rounded. An explicit list never merges two classes.
+  #[error(
+    "class {}: slot size {} is not above the class before it",
+    .0.position(),
+    .0.slot_size()
+  )]
+  ClassOrder(ClassFault),
+  /// The class's arena would exceed `isize::MAX` bytes.
+  #[error(
+    "class {}: {} slots of {} bytes exceed isize::MAX",
+    .0.position(),
+    .0.slots(),
+    .0.slot_size()
+  )]
+  ArenaTooLarge(ClassFault),
+  /// The allocator refused the class's arena or its free stack.
+  #[error(
+    "class {}: the allocator refused {} slots of {} bytes",
+    .0.position(),
+    .0.slots(),
+    .0.slot_size()
+  )]
+  Alloc(ClassFault),
 }
 
 /// Why a [`BufLease`](crate::BufLease) window operation was refused. The
@@ -75,6 +149,89 @@ impl AllocFailed {
   #[inline]
   pub const fn bytes(&self) -> usize {
     self.bytes
+  }
+}
+
+/// The payload of [`BuildError::TooManyClasses`]: how many classes the list
+/// held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooManyClasses {
+  given: usize,
+}
+
+impl TooManyClasses {
+  /// A list of `given` classes.
+  #[inline]
+  pub(crate) const fn new(given: usize) -> Self {
+    Self { given }
+  }
+
+  /// The number of classes the list held.
+  #[inline]
+  pub const fn given(&self) -> usize {
+    self.given
+  }
+}
+
+/// The payload of [`BuildError::SlotAlign`]: the alignment refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadAlign {
+  align: usize,
+}
+
+impl BadAlign {
+  /// A refused slot alignment of `align` bytes.
+  #[inline]
+  pub(crate) const fn new(align: usize) -> Self {
+    Self { align }
+  }
+
+  /// The slot alignment the configuration asked for, in bytes.
+  #[inline]
+  pub const fn align(&self) -> usize {
+    self.align
+  }
+}
+
+/// The payload of the [`BuildError`] variants that name one class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassFault {
+  position: usize,
+  slot_size: u32,
+  slots: u16,
+}
+
+impl ClassFault {
+  /// The class at `position`, with `slot_size` and `slots`.
+  #[inline]
+  pub(crate) const fn new(position: usize, slot_size: u32, slots: u16) -> Self {
+    Self {
+      position,
+      slot_size,
+      slots,
+    }
+  }
+
+  /// The class's index in the list being resolved: the explicit list, or the
+  /// default one. For [`BuildError::ArenaTooLarge`] and [`BuildError::Alloc`]
+  /// it is the index among the resolved classes, which is the same for an
+  /// explicit list.
+  #[inline]
+  pub const fn position(&self) -> usize {
+    self.position
+  }
+
+  /// The class's slot size, in bytes: the resolved size where the class has
+  /// one, and the size its spec gave otherwise.
+  #[inline]
+  pub const fn slot_size(&self) -> u32 {
+    self.slot_size
+  }
+
+  /// The class's slot count.
+  #[inline]
+  pub const fn slots(&self) -> u16 {
+    self.slots
   }
 }
 
