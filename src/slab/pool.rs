@@ -2,7 +2,9 @@
 //! capsule, and its fallback policy. Safe code.
 //!
 //! The hot paths make one class lookup each. A miss goes to a cold handler,
-//! which applies the policy of §2.5:
+//! which applies the policy of §2.5. A handler returns a heap buffer's parts,
+//! never a lease: the lease capsule builds every lease, so the hot path and
+//! the cold one join on scalars, not through memory.
 //!
 //! | Case | `Never` | `Oversize` | `OversizeAndExhausted` |
 //! |---|---|---|---|
@@ -17,7 +19,7 @@
 use core::fmt;
 use std::rc::Rc;
 
-use super::lease::{PoolInner, SlabLease};
+use super::lease::{HeapParts, PoolInner, SlabLease, heap_parts};
 use crate::{
   BuildError, CheckoutError, ClassSpec, HeapFallback, Oversize, PoolConfig, ResolvedConfig,
   SizeClass,
@@ -103,9 +105,7 @@ impl LocalSlabPool {
   /// Each class and its exact spec, smallest first.
   #[inline]
   pub fn classes(&self) -> impl ExactSizeIterator<Item = (SizeClass, ClassSpec)> + '_ {
-    let specs = self.0.arenas().specs();
-    let count = u8::try_from(specs.len()).unwrap_or(u8::MAX);
-    (0..count).map(SizeClass::new).zip(specs.iter().copied())
+    SizeClass::all().zip(self.0.arenas().specs().iter().copied())
   }
 
   /// The statistics of `class`, or `None` when the pool has no such class.
@@ -183,7 +183,7 @@ pub(crate) fn checkout_from(
 ) -> Result<SlabLease, CheckoutError> {
   match inner.arenas().class_for(min_len) {
     Some(class) => checkout_class_from(inner, class),
-    None => oversize(inner, min_len),
+    None => oversize(inner, min_len).map(SlabLease::from_heap),
   }
 }
 
@@ -194,16 +194,15 @@ pub(crate) fn checkout_class_from(
   inner: &Rc<PoolInner>,
   class: SizeClass,
 ) -> Result<SlabLease, CheckoutError> {
-  match SlabLease::pop(inner, class) {
-    Some(lease) => Ok(lease),
-    None => miss(inner, class),
-  }
+  SlabLease::checkout_class(inner, class)
 }
 
-/// The miss handler: no such class, or an empty one.
+/// The miss handler: no such class, or an empty one. It returns the parts of
+/// a heap buffer for the exhaustion fallback, which the lease capsule makes
+/// into a lease.
 #[cold]
 #[inline]
-fn miss(inner: &Rc<PoolInner>, class: SizeClass) -> Result<SlabLease, CheckoutError> {
+pub(crate) fn miss(inner: &Rc<PoolInner>, class: SizeClass) -> Result<HeapParts, CheckoutError> {
   let Some(arena) = inner.arenas().get(class) else {
     return Err(CheckoutError::NoSuchClass(class));
   };
@@ -214,17 +213,18 @@ fn miss(inner: &Rc<PoolInner>, class: SizeClass) -> Result<SlabLease, CheckoutEr
       if slot_size > inner.max_heap_len() {
         return Err(CheckoutError::Exhausted(class));
       }
-      let lease = SlabLease::heap(inner, widen(slot_size))?;
+      let parts = heap_parts(inner, widen(slot_size))?;
       inner.count_fallback(class);
-      Ok(lease)
+      Ok(parts)
     }
   }
 }
 
-/// The oversize handler: `min_len` is above every class.
+/// The oversize handler: `min_len` is above every class. It returns the parts
+/// of a heap buffer, which the lease capsule makes into a lease.
 #[cold]
 #[inline]
-fn oversize(inner: &Rc<PoolInner>, min_len: usize) -> Result<SlabLease, CheckoutError> {
+fn oversize(inner: &Rc<PoolInner>, min_len: usize) -> Result<HeapParts, CheckoutError> {
   let largest = inner
     .arenas()
     .specs()
@@ -238,9 +238,9 @@ fn oversize(inner: &Rc<PoolInner>, min_len: usize) -> Result<SlabLease, Checkout
         let limit = largest.max(max_heap_len);
         return Err(CheckoutError::Oversize(Oversize::new(min_len, limit)));
       }
-      let lease = SlabLease::heap(inner, min_len)?;
+      let parts = heap_parts(inner, min_len)?;
       inner.count_oversize();
-      Ok(lease)
+      Ok(parts)
     }
   }
 }

@@ -928,18 +928,31 @@ jobs:
       - name: b3_idle_active, the full run
         run: cargo bench -p memslab-bench --bench b3_idle_active -- --full
       # G1: callgrind's instructions for one `checkout_class` and return pair,
-      # read over 100 000 pairs. The step fails when valgrind does not install,
-      # the pair binary is missing, or callgrind gives no total, and never on
-      # the number itself. Each pipe's last command reads all of its input, so
-      # no SIGPIPE fails a step that holds a reading.
+      # read over 100 000 pairs, with the toolchain pinned, so the count is a
+      # function of the source alone. The step fails when valgrind does not
+      # install, the pair binary is missing, callgrind gives no total, the
+      # total is not a whole number of instructions per pair (one fixed path),
+      # or the count lies outside [G1_FLOOR, G1_BUDGET]. The floor is the
+      # recorded reading, so a reading of zero, or a lost check, fails too. A
+      # change that moves the count restates the floor or the budget here, and
+      # a new pin is measured afresh. The pin stays at or above the crate's
+      # `rust-version`: no lock file is committed, and cargo resolves for that
+      # version. Each pipe's last command reads all of its input, so no SIGPIPE
+      # fails a step that holds a reading.
       - name: G1, instructions per pair under callgrind
         shell: bash
+        env:
+          G1_TOOLCHAIN: 1.100.1
+          G1_FLOOR: 71
+          G1_BUDGET: 72
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y valgrind
+          rustup toolchain install "$G1_TOOLCHAIN" --profile minimal --no-self-update
+          rustc_version="$(rustc "+$G1_TOOLCHAIN" -V)"
           ldd --version | sed -n 1p
-          exe="$(cargo bench -p memslab-bench --bench pair --no-run --message-format=json \
+          exe="$(cargo "+$G1_TOOLCHAIN" bench -p memslab-bench --bench pair --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "pair" and .executable != null) | .executable' \
             | tail -1)"
           if [ -z "$exe" ]; then
@@ -949,11 +962,22 @@ jobs:
           valgrind --tool=callgrind --callgrind-out-file=cg.out \
             --toggle-collect='*g1_checkout_class_and_return*' "$exe" 100000
           total="$(callgrind_annotate cg.out | awk '/PROGRAM TOTALS/ && !seen { gsub(",", "", $1); print $1; seen = 1 }')"
-          if [ -z "$total" ]; then
-            echo "::error::callgrind_annotate printed no total"
+          case "$total" in
+            '' | *[!0-9]*)
+              echo "::error::callgrind_annotate printed no total"
+              exit 1
+              ;;
+          esac
+          per=$((total / 100000))
+          echo "G1: $per instructions per pair (floor $G1_FLOOR, budget $G1_BUDGET; $rustc_version)"
+          if [ $((total % 100000)) -ne 0 ]; then
+            echo "::error::G1: $total instructions over 100000 pairs is not one fixed path per pair"
             exit 1
           fi
-          echo "G1: $((total / 100000)) instructions per pair (budget 64)"
+          if [ "$per" -lt "$G1_FLOOR" ] || [ "$per" -gt "$G1_BUDGET" ]; then
+            echo "::error::G1: $per instructions per pair, outside [$G1_FLOOR, $G1_BUDGET]"
+            exit 1
+          fi
 
   # What crates.io would receive: the file list, which `include` in
   # `Cargo.toml` decides, then a dry-run publish, which builds the packaged

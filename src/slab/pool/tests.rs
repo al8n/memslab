@@ -20,8 +20,8 @@ fn default_pool() -> LocalSlabPool {
   LocalSlabPool::new(PoolConfig::new()).unwrap()
 }
 
-fn c(index: u8) -> SizeClass {
-  SizeClass::new(index)
+fn c(index: usize) -> SizeClass {
+  SizeClass::new(index).unwrap()
 }
 
 fn oversize(requested: usize, limit: usize) -> CheckoutError {
@@ -146,6 +146,9 @@ fn size_class_from_another_pool() {
     &[ClassSpec::new(4096, 1), ClassSpec::new(8192, 1)],
     HeapFallback::Never,
   );
+  // Every class of a pool of `MAX_CLASSES` has a name, and they count up.
+  assert_eq!(p8.classes().len(), 8);
+  assert!(p8.classes().map(|(class, _)| class.index()).eq(0..8));
   let c5 = p8.classes().nth(5).unwrap().0;
   let c1 = p8.classes().nth(1).unwrap().0;
   assert_eq!(

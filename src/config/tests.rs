@@ -18,7 +18,10 @@ fn class_spec_at_least_keeps_its_minimum() {
 
 #[test]
 fn size_class_and_slot_id_expose_their_numbers() {
-  assert_eq!(SizeClass::new(5).index(), 5);
+  assert_eq!(SizeClass::new(5).map(SizeClass::index), Some(5));
+  assert_eq!(SizeClass::new(7).map(SizeClass::index), Some(7));
+  assert_eq!(SizeClass::new(8), None);
+  assert_eq!(format!("{:?}", SizeClass::new(3).unwrap()), "SizeClass(3)");
   assert_eq!(SlotId::new(7).get(), 7);
 }
 
