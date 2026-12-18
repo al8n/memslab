@@ -30,6 +30,13 @@
 //! | `pop` | `top - 1` | The id leaves the stack as its one `Slot` is made. |
 //! | `push` | `free[top] = id`, then `top + 1` | The `Slot` is consumed as its id returns, and only if it matches this arena and the stack has room. |
 //!
+//! **I4, the stack's length.** `free.len() == slots`: `Arena::new` pushes
+//! exactly `slots` ids, and nothing else changes the length, since the stack
+//! is only read through `get` and written through `Cell::set`. `push` uses it:
+//! the stack has room exactly when `free.get(top)` finds a cell. No `unsafe`
+//! block rests on I4. Were it broken, `push` would refuse early, which leaks,
+//! or accept only a `Slot` that matches this arena, which I3 bounds.
+//!
 //! # What `pop` promises another capsule
 //!
 //! `slab/lease.rs`'s proofs (U0, and U4a to U8) rest on three promises about
@@ -190,8 +197,11 @@ impl Arena {
   /// or `None` when no id is free. A `None` changes nothing.
   #[inline]
   pub(crate) fn pop(&self) -> Option<Slot> {
-    let top = self.top.get().checked_sub(1)?;
-    let id = self.free.get(usize::from(top))?.get();
+    let top = self.top.get();
+    // The top free id sits at index `top - 1`. On an empty stack that index
+    // wraps to `usize::MAX`, which no slice holds, so `get` refuses it: one
+    // test, the slice's own bound, for an empty stack and for the index.
+    let id = self.free.get(usize::from(top).wrapping_sub(1))?.get();
     if id >= self.slots {
       return None;
     }
@@ -218,11 +228,12 @@ impl Arena {
       // SAFETY: U12. `[ptr, ptr + len)` is slot `id`, inside the live arena.
       unsafe { crate::sanitize::unpoison(ptr, len) };
     }
-    // Stored last, so every early return above changes nothing. CANARY, under
-    // `memslab_canary_alias` only: it is not stored, so the next pop leases
-    // the same slot again; see tests/canary.rs.
+    // Stored last, so every early return above changes nothing. `top` is at
+    // least 1 here, since index `top - 1` was in bounds, so this does not
+    // wrap. CANARY, under `memslab_canary_alias` only: it is not stored, so
+    // the next pop leases the same slot again; see tests/canary.rs.
     #[cfg(not(memslab_canary_alias))]
-    self.top.set(top);
+    self.top.set(top.wrapping_sub(1));
     Some(Slot {
       ptr,
       len: self.slot_size,
@@ -237,22 +248,17 @@ impl Arena {
   pub(crate) fn push(&self, slot: Slot) {
     let top = self.top.get();
     let id = slot.id.get();
-    let matches = slot_matches(
-      self.base.addr().get(),
-      self.slot_size,
-      self.slots,
-      slot.ptr.addr().get(),
-      id,
-    );
-    if !matches || top >= self.slots {
+    if !self.slot_matches(slot.ptr.addr().get(), id) {
       return;
     }
+    // The stack has room exactly when `top < slots`, which by I4 is exactly
+    // when `free.get(top)` finds a cell. A full stack refuses the slot here.
     let Some(cell) = self.free.get(usize::from(top)) else {
       return;
     };
-    let Some(new_top) = top.checked_add(1) else {
-      return;
-    };
+    // `top < free.len() <= u16::MAX`, so this does not wrap. Were it to, the
+    // stack would lose its ids, which leaks them and duplicates none (I3).
+    let new_top = top.wrapping_add(1);
     #[cfg(memslab_asan_poison)]
     if let Ok(len) = usize::try_from(self.slot_size) {
       // SAFETY: U12. The slot matched this arena: `[slot.ptr, slot.ptr + len)`
@@ -285,6 +291,28 @@ impl Arena {
   #[inline]
   fn is_full(&self) -> bool {
     self.top.get() == self.slots
+  }
+
+  /// Whether `ptr`, an address as `addr().get()`, is slot `id` of this arena:
+  /// `id < slots`, and `ptr == base + id * slot_size`.
+  ///
+  /// With `id < slots`, a matching address lies inside this arena's
+  /// allocation, and no other live allocation overlaps it, so the test is
+  /// complete, even against an adjacent arena of another slot size (§3.5).
+  #[inline]
+  fn slot_matches(&self, ptr: usize, id: u16) -> bool {
+    if id >= self.slots {
+      return false;
+    }
+    // A `u16` times a `u32` fits a `u64`, and the conversion is the identity
+    // on 64-bit targets, so neither step can refuse here.
+    let off = u64::from(id)
+      .checked_mul(u64::from(self.slot_size))
+      .and_then(|off| usize::try_from(off).ok());
+    // `id < slots`, so `off < slots * slot_size <= layout.size()`. The arena
+    // is one allocation (U1), and an allocation ends at or below `usize::MAX`
+    // (`core::ptr`'s allocation rules), so the sum does not wrap.
+    off.map(|off| self.base.addr().get().wrapping_add(off)) == Some(ptr)
   }
 }
 
@@ -389,23 +417,6 @@ fn arena_layout(slot_size: u32, slots: u16, arena_align: usize) -> Option<Layout
     .checked_mul(usize::from(slots))?;
   let size = size.checked_next_multiple_of(arena_align)?;
   Layout::from_size_align(size, arena_align).ok()
-}
-
-/// Whether `id < slots` and `ptr == base + id * slot_size`, every step
-/// checked. Callers pass addresses as `addr().get()`.
-///
-/// With `id < slots`, a matching address lies inside the arena that starts at
-/// `base`, and no other live allocation overlaps it, so the test is complete,
-/// even against an adjacent arena of another slot size (§3.5).
-#[inline]
-fn slot_matches(base: usize, slot_size: u32, slots: u16, ptr: usize, id: u16) -> bool {
-  if id >= slots {
-    return false;
-  }
-  let off = u64::from(id)
-    .checked_mul(u64::from(slot_size))
-    .and_then(|off| usize::try_from(off).ok());
-  off.and_then(|off| base.checked_add(off)) == Some(ptr)
 }
 
 #[cfg(test)]

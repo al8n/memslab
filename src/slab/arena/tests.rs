@@ -1,6 +1,6 @@
 use std::vec::Vec;
 
-use super::{Arena, Arenas, Slot, slot_matches};
+use super::{Arena, Arenas, Slot};
 use crate::{BuildError, ClassFault, PoolConfig, SizeClass, SlotId};
 
 /// An arena of `slots` slots of `slot_size` bytes, at 4096, as class 0.
@@ -103,13 +103,46 @@ fn slot_addresses_are_base_plus_id_times_size() {
 
 #[test]
 fn slot_matches_is_exact() {
-  assert!(slot_matches(0x10000, 4096, 4, 0x10000 + 2 * 4096, 2));
-  assert!(!slot_matches(0x10000, 4096, 4, 0x10000 + 2 * 4096 + 1, 2));
+  let a = arena(4096, 4);
+  let base = a.base.addr().get();
+  assert!(a.slot_matches(base + 2 * 4096, 2));
+  assert!(!a.slot_matches(base + 2 * 4096 + 1, 2));
+  assert!(!a.slot_matches(base + 2 * 4096 - 1, 2));
+  assert!(!a.slot_matches(base + 3 * 4096, 2));
   // Id 4 at the address the formula gives it: outside a 4-slot arena.
-  assert!(!slot_matches(0x10000, 4096, 4, 0x10000 + 4 * 4096, 4));
-  // `base + 4096` overflows: refused, never wrapped, and no panic.
-  let base = usize::MAX - 10;
-  assert!(!slot_matches(base, 4096, 4, base.wrapping_add(4096), 1));
+  assert!(!a.slot_matches(base + 4 * 4096, 4));
+}
+
+/// I4: the free stack has one cell per slot, whatever the arena's shape, up
+/// to the largest a `u16` counts.
+#[test]
+fn the_stack_has_one_cell_per_slot() {
+  for (slot_size, slots) in [(4096, 1), (4096, 2), (4096, 256), (1, u16::MAX)] {
+    let a = arena(slot_size, slots);
+    assert_eq!(a.free.len(), usize::from(slots), "{slot_size} x {slots}");
+    assert_eq!(a.free(), slots);
+  }
+}
+
+/// `pop`'s one test at the largest stack: a full stack hands out id 0 from
+/// index `u16::MAX - 1`, and an empty one, whose index wraps past every
+/// slice, refuses and changes nothing.
+#[test]
+fn pop_at_the_largest_stack() {
+  let a = arena(1, u16::MAX);
+  let first = a.pop().unwrap();
+  assert_eq!(first.id(), SlotId::new(0));
+  assert_eq!(a.free(), u16::MAX - 1);
+  a.push(first);
+  assert_eq!(a.free(), u16::MAX);
+  // Every id out, as far as the stack knows: set by hand, since popping them
+  // all one by one is slow under miri.
+  a.top.set(0);
+  assert!(a.pop().is_none());
+  assert_eq!(a.free(), 0);
+  // Every id home again, so the arena is freed when it drops.
+  a.top.set(u16::MAX);
+  assert!(a.is_full());
 }
 
 #[test]
@@ -148,7 +181,8 @@ fn push_refuses_an_id_outside_the_arena_at_its_formula_address() {
 #[test]
 fn push_refuses_into_a_full_stack() {
   let y = arena(4096, 2);
-  // Id 0 at its true address: only the full check can refuse it.
+  // Id 0 at its true address: only the room test, which is the index test
+  // (I4), can refuse it.
   let forged = Slot {
     ptr: y.base,
     len: 4096,
