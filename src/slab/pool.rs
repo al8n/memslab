@@ -105,9 +105,7 @@ impl LocalSlabPool {
   /// Each class and its exact spec, smallest first.
   #[inline]
   pub fn classes(&self) -> impl ExactSizeIterator<Item = (SizeClass, ClassSpec)> + '_ {
-    let specs = self.0.arenas().specs();
-    let count = u8::try_from(specs.len()).unwrap_or(u8::MAX);
-    (0..count).map(SizeClass::new).zip(specs.iter().copied())
+    SizeClass::all().zip(self.0.arenas().specs().iter().copied())
   }
 
   /// The statistics of `class`, or `None` when the pool has no such class.

@@ -180,8 +180,11 @@ fn the_stack_is_full_exactly_when_every_id_is_home() {
 fn arenas_build_every_class_and_pick_the_smallest_fit() {
   let config = PoolConfig::new().resolve_with_page(4096).unwrap();
   let arenas = Arenas::new(&config).unwrap();
-  assert_eq!(arenas.get(SizeClass::new(3)).unwrap().slot_size(), 262_144);
-  assert!(arenas.get(SizeClass::new(4)).is_none());
+  assert_eq!(
+    arenas.get(SizeClass::new(3).unwrap()).unwrap().slot_size(),
+    262_144
+  );
+  assert!(arenas.get(SizeClass::new(4).unwrap()).is_none());
   assert_eq!(arenas.specs(), config.classes());
   assert_eq!(arenas.arena_align(), config.arena_align());
   for (len, class) in [
@@ -191,7 +194,11 @@ fn arenas_build_every_class_and_pick_the_smallest_fit() {
     (262_144, Some(3)),
     (262_145, None),
   ] {
-    assert_eq!(arenas.class_for(len), class.map(SizeClass::new), "{len}");
+    assert_eq!(
+      arenas.class_for(len),
+      class.and_then(SizeClass::new),
+      "{len}"
+    );
   }
 }
 

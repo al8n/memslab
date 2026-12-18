@@ -23,7 +23,7 @@ fn two() -> Rc<PoolInner> {
 }
 
 fn c0() -> SizeClass {
-  SizeClass::new(0)
+  SizeClass::new(0).unwrap()
 }
 
 /// `checkout_class`'s hit path alone: a lease over a slot of `class`, or
@@ -70,7 +70,7 @@ fn pop_gives_an_empty_window_over_the_slot() {
 #[test]
 fn pop_of_a_missing_class_or_an_empty_arena_is_none() {
   let pool = two();
-  assert!(pop(&pool, SizeClass::new(5)).is_none());
+  assert!(pop(&pool, SizeClass::new(5).unwrap()).is_none());
   let one = inner(&[ClassSpec::new(4096, 1)], false);
   let first = lease(&one);
   assert!(pop(&one, c0()).is_none());

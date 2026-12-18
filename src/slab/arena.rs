@@ -360,7 +360,7 @@ impl Arenas {
       .specs()
       .iter()
       .position(|spec| len <= usize::try_from(spec.slot_size()).unwrap_or(usize::MAX))?;
-    u8::try_from(position).ok().map(SizeClass::new)
+    SizeClass::new(position)
   }
 
   /// The exact spec of each class, as built, smallest first.

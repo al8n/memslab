@@ -2,7 +2,7 @@
 //! specs, the heap fallback policy, and the resolution that checks them. Core
 //! tier, safe code: pure validation, apart from the page-size query.
 
-use core::alloc::Layout;
+use core::{alloc::Layout, fmt};
 
 use crate::{
   BadAlign, BuildError, ClassFault, DEFAULT_MAX_HEAP_LEN, DEFAULT_SLOT_ALIGN, MAX_CLASSES,
@@ -13,21 +13,75 @@ use crate::{
 ///
 /// It is a name, not a capability. A class from another pool names the class
 /// at the same index in this one, if there is one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SizeClass(ClassIndex);
+
+/// A class index, one of `MAX_CLASSES` values by its type.
+///
+/// A `SizeClass` holds one, so the compiler knows that every class index is
+/// below `MAX_CLASSES`, and a lookup by class needs no bound check of its own.
+/// The core tier has no pool, so nothing makes a class there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SizeClass(u8);
+#[repr(u8)]
+#[cfg_attr(
+  not(any(feature = "std", feature = "alloc", test)),
+  expect(
+    dead_code,
+    reason = "the core tier has no pool, so nothing makes a class"
+  )
+)]
+enum ClassIndex {
+  C0,
+  C1,
+  C2,
+  C3,
+  C4,
+  C5,
+  C6,
+  C7,
+}
+
+impl ClassIndex {
+  /// Every index, smallest first. Its length is `MAX_CLASSES` by its type, so
+  /// the enum and the constant cannot drift apart.
+  #[cfg(any(feature = "std", feature = "alloc", test))]
+  const ALL: [ClassIndex; MAX_CLASSES] = [
+    ClassIndex::C0,
+    ClassIndex::C1,
+    ClassIndex::C2,
+    ClassIndex::C3,
+    ClassIndex::C4,
+    ClassIndex::C5,
+    ClassIndex::C6,
+    ClassIndex::C7,
+  ];
+}
 
 impl SizeClass {
-  /// The class with index `index`.
+  /// The class with index `index`, or `None` from `MAX_CLASSES` up.
   #[cfg(any(feature = "std", feature = "alloc", test))]
   #[inline]
-  pub(crate) const fn new(index: u8) -> Self {
-    Self(index)
+  pub(crate) fn new(index: usize) -> Option<Self> {
+    ClassIndex::ALL.get(index).copied().map(Self)
+  }
+
+  /// Every class a pool can have, smallest first: `MAX_CLASSES` of them.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  #[inline]
+  pub(crate) fn all() -> impl ExactSizeIterator<Item = SizeClass> {
+    ClassIndex::ALL.into_iter().map(Self)
   }
 
   /// The class's index among its pool's classes, smallest first.
   #[inline]
   pub const fn index(self) -> usize {
     self.0 as usize
+  }
+}
+
+impl fmt::Debug for SizeClass {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("SizeClass").field(&self.index()).finish()
   }
 }
 
