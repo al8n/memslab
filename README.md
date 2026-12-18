@@ -25,16 +25,20 @@ A network driver that keeps a buffer per connection pays for it whether the conn
 
 ## Status
 
-0.0.0 is the first piece:
+0.0.0 holds:
 
+- `LocalSlabPool` and `SlabLease`: the slab pool. Each size class is one page-aligned arena of fixed-size slots, with a `u16` free list, and a lease returns its slot when it drops. A request no class holds, or a class with no free slot, goes to the heap under the pool's `HeapFallback`. A pool and its leases are neither `Send` nor `Sync`: a pool belongs to one core.
 - `HeapBufPool` and `HeapLease`: one heap allocation per checkout. It is the baseline the slab pool is measured against, and the pool for work-stealing runtimes, whose futures need `Send` buffers.
+- The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks once; `SizeClass`, `SlotId` and `ClassStats`.
 - The sealed traits `BufPool` and `BufLease`, which every pool and lease of the crate implements.
-- The errors `CheckoutError`, `LeaseError`, `FillError` and `RelocateError`, and their payloads.
-- The constants `MIN_POOLED_LEN` and `DEFAULT_MAX_HEAP_LEN`.
+- The errors `CheckoutError`, `LeaseError`, `FillError`, `RelocateError` and `BuildError`, and their payloads.
+- The constants `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
 
-The slab pool, `LocalSlabPool` and its `SlabLease`, comes next, and then a scratch slab.
+A scratch slab comes next.
 
-## Example
+## Examples
+
+The heap pool:
 
 ```rust
 use memslab::HeapBufPool;
@@ -64,20 +68,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The slab pool, and the hand-off of a lease's data to another thread:
+
+```rust
+use memslab::{LocalSlabPool, PoolConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // The default classes: slots of 4, 16, 64 and 256 KiB, one arena each.
+  let pool = LocalSlabPool::new(PoolConfig::new())?;
+  let mut lease = pool.checkout(1024)?;
+  assert_eq!(lease.capacity(), 4096);
+
+  lease.extend_from_slice(b"HTTP/1.1 200 OK\r\n")?;
+  lease.consume(9)?;
+  assert_eq!(lease.data(), b"200 OK\r\n");
+
+  let appended = lease.fill_with(|spare| {
+    Ok::<_, std::convert::Infallible>(spare[..4].write_copy_of_slice(b"body"))
+  })?;
+  assert_eq!(appended, 4);
+
+  // A heap-backed lease hands its buffer over with no copy; a slab lease
+  // copies its data, and its slot returns to the pool at once.
+  let owned = lease.into_vec().or_else(|lease| lease.to_vec())?;
+  assert_eq!(owned, b"200 OK\r\nbody");
+  Ok(())
+}
+```
+
 ## Feature tiers
 
 | Item | No features | `alloc` | `std` |
 |---|---|---|---|
 | `BufPool`, `BufLease` | ✓ | ✓ | ✓ |
 | The errors and their payloads | ✓ | ✓ | ✓ |
-| `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN` | ✓ | ✓ | ✓ |
+| `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES`, `MAX_SLOTS` | ✓ | ✓ | ✓ |
+| `PoolConfig`, `ResolvedConfig`, `ClassSpec`, `HeapFallback`, `SizeClass`, `SlotId` | ✓ | ✓ | ✓ |
 | `HeapBufPool`, `HeapLease` | | ✓ | ✓ |
+| `LocalSlabPool`, `SlabLease`, `ClassStats` | | ✓ | ✓ |
 
-`std` is the default. `std` and `alloc` are independent: `alloc` alone gives the heap pool without the standard library.
+`std` is the default. `std` and `alloc` are independent: `alloc` alone gives both pools without the standard library. A configuration resolves in every tier; only `std` on Unix asks the host for its page size, and every other build takes it as 4096.
+
+## The page size, on Linux
+
+A slab pool aligns each arena to the host's page. With `std` on Unix, ESP-IDF aside, memslab asks rustix, and turns on rustix's `use-libc-auxv` feature, so `page_size()` is one call to libc's `sysconf`, which cannot panic. Cargo unifies features across a build, so every other rustix user in the same binary then reads its auxv values through libc's `getauxval` too.
 
 ## Unsafe code and its gates
 
-The crate root denies `unsafe_code`, and only the modules that `ci/unsafe_allowlist.txt` lists may lower it, which `ci/unsafe_check.py` enforces. Every `unsafe` block holds one operation, under a `// SAFETY:` comment that states its proof. In 0.0.0 there are three: two `Vec::set_len` calls, behind `commit` and behind `fill_with`'s commit predicate, and the call through which `BufLease::commit` forwards to the inherent `commit`. CI runs every test under miri (Stacked and Tree Borrows, on x86_64, i686 and s390x), AddressSanitizer, LeakSanitizer, MemorySanitizer and valgrind; fuzzes the heap pool against a model; and links a `#[no_panic]` shim of each heap operation in a release build. Each memory gate is proven to bite by a canary: a deliberate defect behind a cfg that no shipped build sets, which the gate must report.
+The crate root denies `unsafe_code`, and only the five modules that `ci/unsafe_allowlist.txt` lists may lower it, which `ci/unsafe_check.py` enforces: `traits`, `heap`, `slab::arena`, `slab::lease`, and `sanitize`, which exists only under CI's AddressSanitizer cfg. Every `unsafe` block holds one operation, under a `// SAFETY:` comment that names its row of the design's unsafe inventory and the invariant it uses.
+
+CI runs every test under miri (Stacked and Tree Borrows, on x86_64, i686 and s390x), AddressSanitizer with free slab slots poisoned, LeakSanitizer, MemorySanitizer and valgrind. It checks the slab pool and the configuration against reference models with property tests, counts every allocation the pools make, fuzzes both pools and the configuration, and runs the paths that leak by design, such as a forgotten lease, in steps of their own. It also links a `#[no_panic]` shim of each heap and slab operation in a release build, building a slab pool's arenas included. The one edge left unshimmed is the `Rc::new` that holds a slab pool's arenas, whose allocation failure aborts. Each memory gate is proven to bite by a canary: a deliberate defect behind a cfg that no shipped build sets, which the gate must report. The canaries are an over-read, an uninitialized commit, a read into a neighbouring slot, one slot leased twice, and a read of a slot after its return.
 
 ## MSRV
 
