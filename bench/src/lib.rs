@@ -8,14 +8,14 @@
 //! - `RetainedBufs`, the status quo: each connection owns a 16 KiB RX buffer
 //!   and a 16 KiB TX buffer for its whole life, and zero-fills the RX buffer on
 //!   every read;
-//! - `HeapSubject`, memslab's `HeapBufPool`: one allocation per lease.
-//!
-//! The slab pool joins them as a third subject once it exists.
+//! - `HeapSubject`, memslab's `HeapBufPool`: one allocation per lease;
+//! - `SlabSubject`, memslab's `LocalSlabPool`: a slot per lease, from the
+//!   class computed once for an RX read.
 
 use std::{hint::black_box, time::Instant};
 
 use hdrhistogram::Histogram;
-use memslab::{HeapBufPool, HeapLease};
+use memslab::{HeapBufPool, HeapLease, LocalSlabPool, SizeClass, SlabLease};
 
 /// The length of each retained buffer, and the RX lease a read asks for.
 pub const RX_LEN: usize = 16 * 1024;
@@ -61,6 +61,9 @@ pub trait BenchLease {
   fn into_vec(self) -> Vec<u8>
   where
     Self: Sized;
+
+  /// The data's first byte, for B2's copy check.
+  fn data_ptr(&self) -> *const u8;
 }
 
 /// A subject: a pool, as a bench drives it.
@@ -78,6 +81,14 @@ pub trait BenchPool {
   /// Gives back a lease that `take` handed out for the same `conn` and `dir`.
   /// A pool drops it; `RetainedBufs` keeps its buffer for the connection.
   fn give(&mut self, conn: usize, dir: Dir, lease: Self::Lease);
+
+  /// A lease for a snapshot body of `len` bytes, which B2 hands off.
+  fn body(&mut self, len: usize) -> Self::Lease;
+
+  /// The free slots of each class, smallest first; only the slab answers.
+  fn free_slots(&self) -> Vec<u16> {
+    Vec::new()
+  }
 }
 
 /// The status quo: a 16 KiB RX buffer and a 16 KiB TX buffer per connection,
@@ -144,6 +155,14 @@ impl BenchPool for RetainedBufs {
   fn give(&mut self, conn: usize, dir: Dir, lease: RetainedLease) {
     *self.slot(conn, dir) = Some(lease.buf);
   }
+
+  /// A fresh `Vec` for the body: the status quo.
+  fn body(&mut self, len: usize) -> RetainedLease {
+    RetainedLease {
+      buf: Vec::with_capacity(len),
+      head: 0,
+    }
+  }
 }
 
 impl BenchLease for RetainedLease {
@@ -176,6 +195,10 @@ impl BenchLease for RetainedLease {
   fn into_vec(self) -> Vec<u8> {
     self.data().to_vec()
   }
+
+  fn data_ptr(&self) -> *const u8 {
+    self.data().as_ptr()
+  }
 }
 
 /// memslab's `HeapBufPool`: one allocation per lease, freed when it is given
@@ -197,6 +220,10 @@ impl BenchPool for HeapSubject {
   fn give(&mut self, _conn: usize, _dir: Dir, lease: HeapLease) {
     drop(lease);
   }
+
+  fn body(&mut self, len: usize) -> HeapLease {
+    self.0.checkout(len).expect("a body within the limit")
+  }
 }
 
 impl BenchLease for HeapLease {
@@ -215,6 +242,108 @@ impl BenchLease for HeapLease {
   fn into_vec(self) -> Vec<u8> {
     HeapLease::into_vec(self)
   }
+
+  fn data_ptr(&self) -> *const u8 {
+    HeapLease::data(self).as_ptr()
+  }
+}
+
+/// memslab's `LocalSlabPool`: a slot per lease, and the heap for a body above
+/// every class. An RX read checks out the class it computed once, which is
+/// the RX hot path of the design's §2.5.
+pub struct SlabSubject {
+  pool: LocalSlabPool,
+  rx: SizeClass,
+}
+
+impl SlabSubject {
+  /// The subject over `pool`, whose class for an RX read is computed here.
+  ///
+  /// # Panics
+  ///
+  /// When no class of `pool` holds an RX read.
+  pub fn new(pool: LocalSlabPool) -> Self {
+    let rx = pool.class_for(RX_LEN).expect("a class holds an RX read");
+    Self { pool, rx }
+  }
+}
+
+impl BenchPool for SlabSubject {
+  type Lease = SlabLease;
+  const NAME: &'static str = "slab";
+
+  fn take(&mut self, _conn: usize, dir: Dir, min_len: usize) -> SlabLease {
+    if dir == Dir::Rx && min_len == RX_LEN {
+      return self
+        .pool
+        .checkout_class(self.rx)
+        .expect("a checkout of the RX class");
+    }
+    self
+      .pool
+      .checkout(min_len)
+      .expect("a checkout within the limit")
+  }
+
+  fn give(&mut self, _conn: usize, _dir: Dir, lease: SlabLease) {
+    drop(lease);
+  }
+
+  fn body(&mut self, len: usize) -> SlabLease {
+    self.pool.checkout(len).expect("a body within the limit")
+  }
+
+  fn free_slots(&self) -> Vec<u16> {
+    self
+      .pool
+      .classes()
+      .map(|(class, _)| self.pool.stats(class).map_or(0, |stats| stats.free()))
+      .collect()
+  }
+}
+
+impl BenchLease for SlabLease {
+  fn write(&mut self, src: &[u8]) {
+    self.extend_from_slice(src).expect("the write fits");
+  }
+
+  fn data(&self) -> &[u8] {
+    SlabLease::data(self)
+  }
+
+  fn consume(&mut self, n: usize) {
+    SlabLease::consume(self, n).expect("the consume is within the data");
+  }
+
+  /// The hand-off idiom: a heap-backed lease hands its buffer over, and a
+  /// slab-backed one copies, so its slot returns at once.
+  fn into_vec(self) -> Vec<u8> {
+    SlabLease::into_vec(self)
+      .or_else(|lease| lease.to_vec())
+      .expect("the copy is allocated")
+  }
+
+  fn data_ptr(&self) -> *const u8 {
+    SlabLease::data(self).as_ptr()
+  }
+}
+
+/// B2, a snapshot of `len` bytes: 16 KiB RX reads into one body lease, then
+/// the hand-off to another thread's `Vec`. Returns the `Vec`, and whether the
+/// hand-off copied the data.
+pub fn snapshot<P: BenchPool>(pool: &mut P, len: usize) -> (Vec<u8>, bool) {
+  let read = [b's'; RX_LEN];
+  let mut body = pool.body(len);
+  let mut left = len;
+  while left > 0 {
+    let n = left.min(RX_LEN);
+    body.write(&read[..n]);
+    left -= n;
+  }
+  let start = body.data_ptr();
+  let handed_over = body.into_vec();
+  let copied = handed_over.as_ptr() != start;
+  (handed_over, copied)
 }
 
 /// B1, one small POST on connection `conn`: a 200-byte request encoded into a
@@ -238,7 +367,7 @@ pub fn small_post<P: BenchPool>(pool: &mut P, conn: usize) {
 /// TX leases, and only when all of them hold theirs does each encode, read,
 /// consume and give both back. So `count` RX and `count` TX leases are out at
 /// the peak.
-fn cycle<P: BenchPool>(pool: &mut P, first: usize, count: usize) {
+fn cycle<P: BenchPool>(pool: &mut P, first: usize, count: usize, min_free: &mut [u16]) {
   let held: Vec<(usize, P::Lease, P::Lease)> = (first..first + count)
     .map(|conn| {
       let tx = pool.take(conn, Dir::Tx, REQUEST.len());
@@ -246,6 +375,13 @@ fn cycle<P: BenchPool>(pool: &mut P, first: usize, count: usize) {
       (conn, tx, rx)
     })
     .collect();
+  // The peak: every lease of the cycle is out. Sampled only when tracked, so
+  // an untracked cycle allocates nothing for it.
+  if !min_free.is_empty() {
+    for (least, free) in min_free.iter_mut().zip(pool.free_slots()) {
+      *least = (*least).min(free);
+    }
+  }
   for (conn, mut tx, mut rx) in held {
     tx.write(&REQUEST);
     let sent = black_box(tx.data()).len();
@@ -258,8 +394,14 @@ fn cycle<P: BenchPool>(pool: &mut P, first: usize, count: usize) {
   }
 }
 
+/// One steady-state cycle of B3: connections `0 .. active` each take their
+/// RX and TX leases, then use and give them back. `counts` measures it.
+pub fn steady_cycle<P: BenchPool>(pool: &mut P, active: usize) {
+  cycle(pool, 0, active, &mut []);
+}
+
 /// What B3 reads for one subject.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Report {
   /// VmRSS after the warm-up, in KiB; `None` off Linux.
   pub rss_after_warmup: Option<u64>,
@@ -273,6 +415,9 @@ pub struct Report {
   pub p99: u64,
   /// The 99.9th percentile steady-state cycle, in nanoseconds.
   pub p999: u64,
+  /// Per class, the fewest free slots at any cycle's peak; empty for a
+  /// subject without classes.
+  pub min_free: Vec<u16>,
 }
 
 /// B3, a mostly idle set of `conns` connections:
@@ -297,10 +442,11 @@ pub fn idle_active<P: BenchPool>(
     (1..=conns).contains(&active),
     "1 to {conns} active connections"
   );
+  let mut min_free = pool.free_slots();
   let mut first = 0;
   while first < conns {
     let count = active.min(conns - first);
-    cycle(pool, first, count);
+    cycle(pool, first, count, &mut min_free);
     first += count;
   }
   let rss_after_warmup = vm_rss_kib();
@@ -308,13 +454,13 @@ pub fn idle_active<P: BenchPool>(
   let mut latency = Histogram::<u64>::new(3).expect("3 significant figures is a valid precision");
   for _ in 0..cycles {
     let start = Instant::now();
-    cycle(pool, 0, active);
+    cycle(pool, 0, active, &mut min_free);
     latency.saturating_record(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
   }
   let rss_steady = vm_rss_kib();
 
   for _ in 0..cycles {
-    cycle(pool, 0, BURST.min(conns));
+    cycle(pool, 0, BURST.min(conns), &mut min_free);
   }
   let rss_after_burst = vm_rss_kib();
 
@@ -325,6 +471,7 @@ pub fn idle_active<P: BenchPool>(
     p50: latency.value_at_quantile(0.5),
     p99: latency.value_at_quantile(0.99),
     p999: latency.value_at_quantile(0.999),
+    min_free,
   }
 }
 

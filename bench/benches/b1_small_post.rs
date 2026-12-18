@@ -3,8 +3,8 @@
 //! subject.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use memslab::HeapBufPool;
-use memslab_bench::{BenchPool, HeapSubject, RetainedBufs, small_post};
+use memslab::{HeapBufPool, LocalSlabPool, PoolConfig};
+use memslab_bench::{BenchPool, HeapSubject, RetainedBufs, SlabSubject, small_post};
 
 fn subject<P: BenchPool>(c: &mut Criterion, mut pool: P) {
   c.bench_function(&format!("small_post/{}", P::NAME), |b| {
@@ -15,6 +15,10 @@ fn subject<P: BenchPool>(c: &mut Criterion, mut pool: P) {
 fn small_posts(c: &mut Criterion) {
   subject(c, RetainedBufs::new(1));
   subject(c, HeapSubject(HeapBufPool::new()));
+  subject(
+    c,
+    SlabSubject::new(LocalSlabPool::new(PoolConfig::new()).unwrap()),
+  );
 }
 
 criterion_group!(benches, small_posts);
