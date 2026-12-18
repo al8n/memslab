@@ -1,7 +1,7 @@
 use core::mem::MaybeUninit;
 use std::{format, panic, rc::Rc, vec, vec::Vec};
 
-use super::{PoolInner, SlabLease, heap_parts};
+use super::{Backing, PoolInner, SlabLease, heap_parts};
 use crate::{
   BufLease, BufPool, CheckoutError, ClassSpec, FillError, LeaseError, LocalSlabPool, NoSpace,
   PoolConfig, SizeClass, SlotId, Underflow,
@@ -395,11 +395,26 @@ fn debug_prints_no_bytes() {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn lease_is_64_bytes() {
+fn lease_is_56_bytes() {
   assert_eq!(
     (size_of::<SlabLease>(), size_of::<Option<SlabLease>>()),
-    (64, 64)
+    (56, 56)
   );
+}
+
+/// U8's premise: a detached lease owns no byte, so its wipe touches none,
+/// even when its pool wipes.
+#[test]
+fn a_detached_lease_wipes_nothing() {
+  let inner = inner(&[ClassSpec::new(4096, 1)], true);
+  let mut h = heap(&inner, 64).unwrap();
+  h.extend_from_slice(&[0xAB; 16]).unwrap();
+  // As `into_vec` leaves a lease, once its buffer belongs to a `Vec`.
+  h.backing = Backing::Detached;
+  h.wipe_if_asked();
+  assert_eq!(h.data(), [0xAB; 16]);
+  // The buffer back to the lease, so its drop frees it.
+  h.backing = Backing::Heap;
 }
 
 #[test]
