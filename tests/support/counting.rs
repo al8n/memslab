@@ -5,7 +5,8 @@
 //! so it never allocates in its own path. Three test hooks ride on it. Each is
 //! armed for the calling thread, and spent by the next call it governs:
 //!
-//! - `fail_next_alloc` refuses the next allocation or reallocation;
+//! - `fail_nth_alloc(n)` lets `n` allocations or reallocations through, then
+//!   refuses one; `fail_next_alloc` is `fail_nth_alloc(0)`;
 //! - `bump_next` serves the next align-1 allocations back to back from a static
 //!   arena, so a test can place one block right after another;
 //! - `arm_probe` copies the first bytes of the next block that is freed.
@@ -54,7 +55,7 @@ thread_local! {
   static ALLOCS: Cell<u64> = const { Cell::new(0) };
   static DEALLOCS: Cell<u64> = const { Cell::new(0) };
   static REALLOCS: Cell<u64> = const { Cell::new(0) };
-  static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+  static FAIL_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
   static BUMP_LEFT: Cell<u32> = const { Cell::new(0) };
   static PROBE_ARMED: Cell<Option<usize>> = const { Cell::new(None) };
   static PROBE: Cell<Option<[u8; PROBE_LEN]>> = const { Cell::new(None) };
@@ -77,11 +78,19 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
 /// Makes the next allocation or reallocation on this thread fail: it returns
 /// null, and is not counted.
 pub fn fail_next_alloc() {
-  FAIL_NEXT.with(|armed| armed.set(true));
+  fail_nth_alloc(0);
+}
+
+/// Lets the next `n` allocations or reallocations on this thread through, and
+/// makes the one after them fail: it returns null, and is not counted.
+pub fn fail_nth_alloc(n: u32) {
+  FAIL_AFTER.with(|armed| armed.set(Some(n)));
 }
 
 /// Serves the next `blocks` align-1 allocations on this thread from the
 /// arena, each one starting where the one before it ends.
+// Only `alloc_oracle` places blocks; `slab_oracle` shares this file.
+#[allow(dead_code)]
 pub fn bump_next(blocks: u32) {
   BUMP_LEFT.with(|left| left.set(blocks));
 }
@@ -116,8 +125,18 @@ fn count(calls: &'static LocalKey<Cell<u64>>) {
 
 /// Whether this call is to fail, which disarms the failure.
 fn take_failure() -> bool {
-  FAIL_NEXT
-    .try_with(|armed| armed.replace(false))
+  FAIL_AFTER
+    .try_with(|armed| match armed.get() {
+      Some(0) => {
+        armed.set(None);
+        true
+      }
+      Some(left) => {
+        armed.set(Some(left - 1));
+        false
+      }
+      None => false,
+    })
     .unwrap_or(false)
 }
 
