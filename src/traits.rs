@@ -141,8 +141,9 @@ pub trait BufPool: sealed::Sealed {
   ///
   /// # Errors
   ///
-  /// [`CheckoutError`] when the request is above the pool's limit, or the
-  /// allocator refuses it.
+  /// [`CheckoutError`] when the request is above the pool's limit, when its
+  /// size class has no free slot and the pool does not fall back to the heap
+  /// ([`CheckoutError::Exhausted`]), or when the allocator refuses it.
   fn checkout(&self, min_len: usize) -> Result<Self::Lease, CheckoutError>;
 }
 
