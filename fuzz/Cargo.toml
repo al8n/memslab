@@ -42,5 +42,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "vec_cache_ops"
+path = "fuzz_targets/vec_cache_ops.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: a workspace of its own, so no build of memslab compiles it.
 [workspace]
