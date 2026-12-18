@@ -41,3 +41,7 @@ harness = false
 [[bench]]
 name = "pair"
 harness = false
+
+[[bench]]
+name = "scratch"
+harness = false

@@ -918,6 +918,8 @@ jobs:
         run: cargo bench -p memslab-bench --bench b3_idle_active -- --quick
       - name: b2_snapshots, one quick pass
         run: cargo bench -p memslab-bench --bench b2_snapshots -- --quick
+      - name: scratch, one quick pass
+        run: cargo bench -p memslab-bench --bench scratch -- --quick
       # The deterministic half of the bench report: allocations per operation,
       # B2's copy flag and its VmRSS. It fails if a slab steady-state pair
       # allocates, or if a heap-backed hand-off copies.

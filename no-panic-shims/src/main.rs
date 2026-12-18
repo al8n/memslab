@@ -44,7 +44,8 @@ use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
 use memslab::{
   BufLease, BufPool, ClassSpec, DEFAULT_MAX_HEAP_LEN, HeapBufPool, HeapFallback, HeapLease,
-  LocalSlabPool, PoolConfig, ResolvedConfig, SizeClass, SlabLease, SlotId,
+  LocalSlabPool, PoolConfig, ResolvedConfig, ScratchGuard, ScratchSlab, SizeClass, SlabLease,
+  SlotId,
 };
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
@@ -602,6 +603,109 @@ shims! {
       Ok(moved) => BufLease::capacity(&moved),
       Err(refused) => BufLease::capacity(&refused.into_lease()),
     }
+  }
+
+  /// `ScratchSlab::new`: its length, or `usize::MAX` on allocation failure.
+  fn shim_scratch_new(len: usize) -> usize {
+    match ScratchSlab::new(len) {
+      Ok(slab) => slab.len(),
+      Err(_) => usize::MAX,
+    }
+  }
+
+  /// `ScratchSlab::len`.
+  fn shim_scratch_len(slab: &ScratchSlab) -> usize {
+    slab.len()
+  }
+
+  /// `ScratchSlab::is_empty`.
+  fn shim_scratch_is_empty(slab: &ScratchSlab) -> bool {
+    slab.is_empty()
+  }
+
+  /// `ScratchSlab::get_mut`: writes `byte` into the first byte if non-empty,
+  /// returning the buffer's length.
+  fn shim_scratch_get_mut(slab: &mut ScratchSlab, byte: u8) -> usize {
+    let buf = slab.get_mut();
+    if let Some(first) = buf.first_mut() {
+      *first = byte;
+    }
+    buf.len()
+  }
+
+  /// `ScratchSlab::scope` with two `take`s: total bytes taken.
+  fn shim_scratch_take(slab: &mut ScratchSlab, a: usize, b: usize) -> usize {
+    let mut scope = slab.scope();
+    let taken_a = scope.take(a).map_or(0, |slice| {
+      if let Some(first) = slice.first_mut() {
+        *first = 0x5A;
+      }
+      slice.len()
+    });
+    let taken_b = scope.take(b).map_or(0, |slice| {
+      if let Some(first) = slice.first_mut() {
+        *first = 0xA5;
+      }
+      slice.len()
+    });
+    taken_a.saturating_add(taken_b)
+  }
+
+  /// `ScratchScope::remaining` after attempting `take(n)`.
+  fn shim_scratch_remaining(slab: &mut ScratchSlab, n: usize) -> usize {
+    let mut scope = slab.scope();
+    let _ = scope.take(n);
+    scope.remaining()
+  }
+
+  /// `ScratchSlab::try_borrow`: the guard's length, or `usize::MAX` if busy.
+  fn shim_scratch_try_borrow(slab: &ScratchSlab) -> usize {
+    match slab.try_borrow() {
+      Ok(guard) => guard.len(),
+      Err(_) => usize::MAX,
+    }
+  }
+
+  /// `ScratchSlab::try_borrow` while another guard is alive: whether it
+  /// returned `ScratchBusy`.
+  fn shim_scratch_busy(slab: &ScratchSlab) -> bool {
+    let Ok(_held) = slab.try_borrow() else {
+      return false;
+    };
+    slab.try_borrow().is_err()
+  }
+
+  /// `ScratchGuard::deref`: its length and first byte (or 0).
+  fn shim_scratch_guard_deref(guard: &ScratchGuard<'_>) -> (usize, u8) {
+    (guard.len(), guard.first().copied().unwrap_or(0))
+  }
+
+  /// `ScratchGuard::deref_mut`: writes `byte` to the first byte if non-empty,
+  /// returning the length.
+  fn shim_scratch_guard_deref_mut(guard: &mut ScratchGuard<'_>, byte: u8) -> usize {
+    if let Some(first) = guard.first_mut() {
+      *first = byte;
+    }
+    guard.len()
+  }
+
+  /// `ScratchGuard::scope` and `take(n)`: remaining bytes.
+  fn shim_scratch_guard_scope(guard: &mut ScratchGuard<'_>, n: usize) -> usize {
+    let mut scope = guard.scope();
+    if let Some(slice) = scope.take(n)
+      && let Some(first) = slice.first_mut()
+    {
+      *first = 0x3C;
+    }
+    scope.remaining()
+  }
+
+  /// `ScratchSlab::with_wipe` and `ScratchSlab::drop`: its length.
+  fn shim_scratch_drop(slab: ScratchSlab, wipe: bool) -> usize {
+    let slab = slab.with_wipe(wipe);
+    let len = slab.len();
+    drop(slab);
+    len
   }
 }
 
@@ -1230,6 +1334,89 @@ fn call_slab_resolve(wrong: &mut Vec<String>) -> usize {
   cases.len()
 }
 
+/// Calls every `ScratchSlab` shim across `len` and `(a, b)` sizes, with and
+/// without the wipe. Returns the number of calls.
+fn call_every_scratch_shim(wrong: &mut Vec<String>) -> usize {
+  let mut calls = 0_usize;
+  let mut expect = |shim: &str, holds: bool| {
+    calls += 1;
+    if !holds {
+      wrong.push(shim.to_owned());
+    }
+  };
+
+  for len in [0_usize, 64, 4096] {
+    expect("shim_scratch_new", shim_scratch_new(black_box(len)) == len);
+    for wipe in [false, true] {
+      let mut slab = ScratchSlab::new(len)
+        .expect("scratch builds")
+        .with_wipe(wipe);
+      expect(
+        "shim_scratch_len",
+        shim_scratch_len(black_box(&slab)) == len,
+      );
+      expect(
+        "shim_scratch_is_empty",
+        shim_scratch_is_empty(black_box(&slab)) == (len == 0),
+      );
+      expect(
+        "shim_scratch_get_mut",
+        shim_scratch_get_mut(black_box(&mut slab), black_box(0x42)) == len,
+      );
+
+      for (a, b) in [(0_usize, 0_usize), (16, 32), (64, 1), (5000, 16)] {
+        let mut s = ScratchSlab::new(len)
+          .expect("scratch builds")
+          .with_wipe(wipe);
+        let expected_a = if a <= len { a } else { 0 };
+        let rem_after_a = len - expected_a;
+        let expected_b = if b <= rem_after_a { b } else { 0 };
+        expect(
+          "shim_scratch_take",
+          shim_scratch_take(black_box(&mut s), black_box(a), black_box(b))
+            == expected_a + expected_b,
+        );
+        expect(
+          "shim_scratch_remaining",
+          shim_scratch_remaining(black_box(&mut s), black_box(a)) == rem_after_a,
+        );
+      }
+
+      expect(
+        "shim_scratch_try_borrow",
+        shim_scratch_try_borrow(black_box(&slab)) == len,
+      );
+      expect("shim_scratch_busy", shim_scratch_busy(black_box(&slab)));
+
+      {
+        let mut guard = slab.try_borrow().expect("slab is unborrowed");
+        let (g_len, g_first) = shim_scratch_guard_deref(black_box(&guard));
+        let expected_first = if len > 0 && !wipe { 0x42 } else { 0 };
+        expect(
+          "shim_scratch_guard_deref",
+          g_len == len && g_first == expected_first,
+        );
+        expect(
+          "shim_scratch_guard_deref_mut",
+          shim_scratch_guard_deref_mut(black_box(&mut guard), black_box(0x77)) == len,
+        );
+        let rem = if 32 <= len { len - 32 } else { len };
+        expect(
+          "shim_scratch_guard_scope",
+          shim_scratch_guard_scope(black_box(&mut guard), black_box(32)) == rem,
+        );
+      }
+
+      expect(
+        "shim_scratch_drop",
+        shim_scratch_drop(black_box(slab), black_box(wipe)) == len,
+      );
+    }
+  }
+
+  calls
+}
+
 /// With `--list`, prints every shim's name and exits. Otherwise calls every
 /// shim over pools with and without the wipe, at the default limit and at a
 /// small one, over leases of several lengths and over sizes on both sides of
@@ -1313,6 +1500,8 @@ fn main() -> ExitCode {
       }
     }
   }
+
+  calls += call_every_scratch_shim(&mut wrong);
 
   println!(
     "{} shims, {calls} calls: {} answer(s) wrong",
