@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "scratch"
 harness = false
+
+[[bench]]
+name = "vec_cache"
+harness = false

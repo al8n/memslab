@@ -44,8 +44,8 @@ use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
 use memslab::{
   BufLease, BufPool, ClassSpec, DEFAULT_MAX_HEAP_LEN, HeapBufPool, HeapFallback, HeapLease,
-  LocalSlabPool, PoolConfig, ResolvedConfig, ScratchGuard, ScratchSlab, SizeClass, SlabLease,
-  SlotId,
+  InFlightVec, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ResolvedConfig, ScratchGuard,
+  ScratchSlab, SizeClass, SlabLease, SlotId, VecCacheConfig,
 };
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
@@ -705,6 +705,88 @@ shims! {
     let slab = slab.with_wipe(wipe);
     let len = slab.len();
     drop(slab);
+    len
+  }
+
+  /// `LocalVecCache::new`: cached count, or `usize::MAX` on error.
+  fn shim_vec_cache_new(config: VecCacheConfig) -> usize {
+    match LocalVecCache::new(config) {
+      Ok(cache) => cache.stats().cached(),
+      Err(_) => usize::MAX,
+    }
+  }
+
+  /// `LocalVecCache::take`: the popped `Vec`'s capacity, or `usize::MAX` when
+  /// empty.
+  fn shim_vec_cache_take(cache: &LocalVecCache) -> usize {
+    cache.take().map_or(usize::MAX, |vec| vec.capacity())
+  }
+
+  /// `LocalVecCache::recycle`: numeric outcome tag (`0` Cached, `1` Full, `2`
+  /// Undersized, `3` Oversized).
+  fn shim_vec_cache_recycle(cache: &LocalVecCache, vec: Vec<u8>) -> u8 {
+    match cache.recycle(vec) {
+      Recycled::Cached => 0,
+      Recycled::Full => 1,
+      Recycled::Undersized => 2,
+      Recycled::Oversized => 3,
+      _ => 255,
+    }
+  }
+
+  /// `LocalVecCache::config`: `(count, capacity, max_capacity, zeroize)`.
+  fn shim_vec_cache_config(cache: &LocalVecCache) -> (usize, usize, usize, bool) {
+    let cfg = cache.config();
+    (
+      cfg.count(),
+      cfg.capacity(),
+      cfg.max_capacity(),
+      cfg.zeroize_on_return(),
+    )
+  }
+
+  /// `LocalVecCache::stats`: `(cached, misses, full, undersized, oversized)`.
+  fn shim_vec_cache_stats(cache: &LocalVecCache) -> (usize, u64, u64, u64, u64) {
+    let s = cache.stats();
+    (s.cached(), s.misses(), s.full(), s.undersized(), s.oversized())
+  }
+
+  /// `LocalVecCache` drop: the cached count before dropping.
+  fn shim_vec_cache_drop(cache: LocalVecCache) -> usize {
+    let cached = cache.stats().cached();
+    drop(cache);
+    cached
+  }
+
+  /// `InFlightVec::new`.
+  fn shim_in_flight_new(vec: Vec<u8>) -> InFlightVec {
+    InFlightVec::new(vec)
+  }
+
+  /// `InFlightVec::as_ptr`: its address.
+  fn shim_in_flight_as_ptr(held: &InFlightVec) -> usize {
+    held.as_ptr().addr()
+  }
+
+  /// `InFlightVec::len`.
+  fn shim_in_flight_len(held: &InFlightVec) -> usize {
+    held.len()
+  }
+
+  /// `InFlightVec::is_empty`.
+  fn shim_in_flight_is_empty(held: &InFlightVec) -> bool {
+    held.is_empty()
+  }
+
+  /// `InFlightVec::complete`.
+  fn shim_in_flight_complete(held: InFlightVec) -> Vec<u8> {
+    held.complete()
+  }
+
+  /// `InFlightVec` drop (called with an empty `Vec` so nothing leaks).
+  fn shim_in_flight_drop(held: InFlightVec) -> usize {
+    let len = held.len();
+    drop(held);
     len
   }
 }
@@ -1417,6 +1499,123 @@ fn call_every_scratch_shim(wrong: &mut Vec<String>) -> usize {
   calls
 }
 
+/// Calls every `LocalVecCache` and `InFlightVec` shim across valid/invalid
+/// configs, cache hits/misses, all four `Recycled` outcomes, and empty-`Vec`
+/// in-flight operations. Returns the number of calls.
+fn call_every_vec_cache_shim(wrong: &mut Vec<String>) -> usize {
+  let mut calls = 0_usize;
+  let mut expect = |shim: &str, holds: bool| {
+    calls += 1;
+    if !holds {
+      wrong.push(shim.to_owned());
+    }
+  };
+
+  expect(
+    "shim_vec_cache_new bad",
+    shim_vec_cache_new(black_box(VecCacheConfig::new(0, 64))) == usize::MAX,
+  );
+  expect(
+    "shim_vec_cache_new ok",
+    shim_vec_cache_new(black_box(VecCacheConfig::new(2, 64))) == 2,
+  );
+
+  for zeroize in [false, true] {
+    let cfg = VecCacheConfig::new(2, 64)
+      .with_max_capacity(128)
+      .with_zeroize_on_return(zeroize);
+    let cache = LocalVecCache::new(cfg).expect("vec cache builds");
+    expect(
+      "shim_vec_cache_config",
+      shim_vec_cache_config(black_box(&cache)) == (2, 64, 128, zeroize),
+    );
+    expect(
+      "shim_vec_cache_stats initial",
+      shim_vec_cache_stats(black_box(&cache)) == (2, 0, 0, 0, 0),
+    );
+
+    // Pop twice (each frees its own block when dropped inside the shim), then
+    // miss once.
+    expect(
+      "shim_vec_cache_take hit1",
+      shim_vec_cache_take(black_box(&cache)) >= 64,
+    );
+    expect(
+      "shim_vec_cache_take hit2",
+      shim_vec_cache_take(black_box(&cache)) >= 64,
+    );
+    expect(
+      "shim_vec_cache_take miss",
+      shim_vec_cache_take(black_box(&cache)) == usize::MAX,
+    );
+
+    let small = Vec::with_capacity(32);
+    expect(
+      "shim_vec_cache_recycle undersized",
+      shim_vec_cache_recycle(black_box(&cache), black_box(small)) == 2,
+    );
+    let big = Vec::with_capacity(512);
+    expect(
+      "shim_vec_cache_recycle oversized",
+      shim_vec_cache_recycle(black_box(&cache), black_box(big)) == 3,
+    );
+
+    let mut cached_a = Vec::with_capacity(64);
+    cached_a.extend_from_slice(b"abc");
+    expect(
+      "shim_vec_cache_recycle cached1",
+      shim_vec_cache_recycle(black_box(&cache), black_box(cached_a)) == 0,
+    );
+    let cached_b = Vec::with_capacity(96);
+    expect(
+      "shim_vec_cache_recycle cached2",
+      shim_vec_cache_recycle(black_box(&cache), black_box(cached_b)) == 0,
+    );
+    let full = Vec::with_capacity(64);
+    expect(
+      "shim_vec_cache_recycle full",
+      shim_vec_cache_recycle(black_box(&cache), black_box(full)) == 1,
+    );
+
+    expect(
+      "shim_vec_cache_stats after",
+      shim_vec_cache_stats(black_box(&cache)) == (2, 1, 1, 1, 1),
+    );
+    expect(
+      "shim_vec_cache_drop",
+      shim_vec_cache_drop(black_box(cache)) == 2,
+    );
+  }
+
+  let empty: Vec<u8> = Vec::new();
+  let empty_ptr = empty.as_ptr().addr();
+  let held = shim_in_flight_new(black_box(empty));
+  expect(
+    "shim_in_flight_as_ptr",
+    shim_in_flight_as_ptr(black_box(&held)) == empty_ptr,
+  );
+  expect(
+    "shim_in_flight_len",
+    shim_in_flight_len(black_box(&held)) == 0,
+  );
+  expect(
+    "shim_in_flight_is_empty",
+    shim_in_flight_is_empty(black_box(&held)),
+  );
+  let recovered = shim_in_flight_complete(black_box(held));
+  expect(
+    "shim_in_flight_complete",
+    recovered.is_empty() && recovered.as_ptr().addr() == empty_ptr,
+  );
+  let held_drop = shim_in_flight_new(black_box(recovered));
+  expect(
+    "shim_in_flight_drop",
+    shim_in_flight_drop(black_box(held_drop)) == 0,
+  );
+
+  calls
+}
+
 /// With `--list`, prints every shim's name and exits. Otherwise calls every
 /// shim over pools with and without the wipe, at the default limit and at a
 /// small one, over leases of several lengths and over sizes on both sides of
@@ -1502,6 +1701,7 @@ fn main() -> ExitCode {
   }
 
   calls += call_every_scratch_shim(&mut wrong);
+  calls += call_every_vec_cache_shim(&mut wrong);
 
   println!(
     "{} shims, {calls} calls: {} answer(s) wrong",
