@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/al8n/memslab"
 documentation = "https://docs.rs/memslab"
 readme = "README.md"
-description = "A thread-per-core buffer pool: page-aligned slab arenas, size-classed slots behind a u16 free list, and RAII leases. 0.0.0 ships the heap baseline and the pool traits."
+description = "A thread-per-core buffer pool: page-aligned slab arenas, size-classed slots behind a u16 free list, and RAII leases."
 keywords = ["buffer-pool", "slab", "io-uring", "thread-per-core", "no-std"]
 categories = ["memory-management", "network-programming", "no-std", "no-std::no-alloc"]
 include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
@@ -15,14 +15,28 @@ include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MI
 [features]
 default = ["std"]
 alloc = ["dep:zeroize", "zeroize?/alloc"]
-std = ["dep:zeroize", "zeroize?/std", "thiserror/std"]
+std = ["dep:zeroize", "zeroize?/std", "thiserror/std", "dep:rustix", "rustix?/std"]
 
 [dependencies]
 thiserror = { version = "2", default-features = false }
 zeroize = { version = "1.9.2", default-features = false, optional = true }
 
+# The page size, for the arena alignment: the std tier's implementation detail,
+# turned on by `std` itself. `use-libc-auxv` makes `page_size()` one `sysconf`
+# call, which cannot panic, in place of the auxv reader of the default Linux
+# backend, which can. ESP-IDF is left out: rustix has no `param` module there.
+[target.'cfg(all(unix, not(target_os = "espidf")))'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["param", "use-libc-auxv"], optional = true }
+
 [dev-dependencies]
 proptest = "1"
+
+# The forget binary leaks by design, so no `--tests` run builds it: each tool
+# runs it in a step of its own, with leak checks off (design §6.2).
+[[test]]
+name = "forget"
+path = "tests/forget.rs"
+test = false
 
 [package.metadata.docs.rs]
 all-features = true
@@ -39,6 +53,14 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # report (`tests/canary.rs`). Unset in every shipped build.
   'cfg(memslab_canary_overread)',
   'cfg(memslab_canary_uninit)',
+  'cfg(memslab_canary_cross_slot)',
+  'cfg(memslab_canary_alias)',
+  'cfg(memslab_canary_reuse)',
+  # CI's ASan run only: free slab slots are poisoned (design §4, U12).
+  'cfg(memslab_asan_poison)',
+  # The leak paths, which leak by design: the forget binary and the arena's
+  # leak branch, each run by a CI step of its own with leak checks off.
+  'cfg(memslab_leak_tests)',
 ] }
 
 [lints.clippy]
