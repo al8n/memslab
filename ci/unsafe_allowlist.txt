@@ -13,3 +13,17 @@ traits
 # `Vec::set_len` behind `commit` and behind the commit predicate (U10), and the
 # `commit` implementations (U11).
 heap
+
+# The slab arenas: the arena's `alloc` and `dealloc` (U1, U2), a slot's start
+# (U3), the slot-sized reborrow (U3a), and the poison calls behind
+# `memslab_asan_poison` (U12).
+slab::arena
+
+# The slab lease's window: the slot or heap buffer it owns (U0), the window's
+# pointers and slices (U4a, U4 to U8), the heap buffer's `from_raw_parts`
+# (U9), and the `commit` implementations (U11).
+slab::lease
+
+# The AddressSanitizer poison calls (U12), compiled only under
+# `--cfg memslab_asan_poison`.
+sanitize

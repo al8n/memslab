@@ -2,7 +2,9 @@
 # Copied from al8n/memspan, `ci/no_panic_shims.py` at `e793502` (main; the file
 # is byte-identical at `7485974`, the head of the branch that merged as it).
 # memslab changed this header and the two sentences of the docstring that
-# described memspan's shims. The code is memspan's.
+# described memspan's shims, and added `--exe PATH`, which skips the build and
+# checks a binary built already (locally, through `cargo-slot`). The rest of
+# the code is memspan's.
 """Link the no-panic shims in release, run them, and find each in the binary.
 
 Run with `python3 ci/no_panic_shims.py` from `.github/workflows/ci.yml`'s
@@ -11,13 +13,13 @@ for the fat one. `--selftest` proves the symbol reading bites, with no build.
 
 # What the link proves, and what this adds
 
-`no-panic-shims/` wraps each heap operation in a `#[no_panic]` shim. A shim that
-keeps a panic edge after optimization refers to a symbol nothing defines, so
-the release build fails to LINK and the error names the shim. A clean link is
-therefore evidence about every shim the linker was handed, and about nothing
-else. A shim the linker never saw -- never called, its call folded to a
-constant, its body deleted as dead -- passes with an empty proof, and a green
-build does not say so.
+`no-panic-shims/` wraps each heap and slab operation in a `#[no_panic]` shim. A
+shim that keeps a panic edge after optimization refers to a symbol nothing
+defines, so the release build fails to LINK and the error names the shim. A
+clean link is therefore evidence about every shim the linker was handed, and
+about nothing else. A shim the linker never saw -- never called, its call folded
+to a constant, its body deleted as dead -- passes with an empty proof, and a
+green build does not say so.
 
 So this asks the artifact rather than the source:
 
@@ -125,12 +127,17 @@ def missing_shims(declared: list[str], nm_output: str) -> tuple[list[str], int]:
 
 def build() -> str:
     """Builds the shims in release and returns the path cargo reports."""
+    # One codegen unit keeps the link-time proof stable against unrelated code
+    # added to the shim crate. It is passed here, not set in the manifest, so
+    # the published crate does not carry a profile for a package it lacks.
     command = [
         "cargo",
         "build",
         "--release",
         "-p",
         PACKAGE,
+        "--config",
+        f"profile.release.package.{PACKAGE}.codegen-units=1",
         "--message-format=json-render-diagnostics",
     ]
     # Diagnostics go to stderr, rendered, and so to the job log; the JSON on
@@ -169,9 +176,10 @@ def run(command: list[str]) -> str:
     return proc.stdout
 
 
-def check() -> int:
+def check(exe: str | None = None) -> int:
     lto = os.environ.get("CARGO_PROFILE_RELEASE_LTO") or "the release profile's own"
-    exe = build()
+    if exe is None:
+        exe = build()
 
     declared = run([exe, "--list"]).split()
     if not declared:
@@ -281,8 +289,13 @@ def selftest() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--exe",
+        metavar="PATH",
+        help="check this binary, built already, instead of building one",
+    )
     args = parser.parse_args()
-    return selftest() if args.selftest else check()
+    return selftest() if args.selftest else check(args.exe)
 
 
 if __name__ == "__main__":

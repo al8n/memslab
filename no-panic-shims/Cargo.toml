@@ -6,7 +6,7 @@ name = "no-panic-shims"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Link-time proof that memslab's heap capsule has no panic path. Never published."
+description = "Link-time proof that memslab's heap and slab capsules have no panic path. Never published."
 
 [features]
 # MUST-FAIL by design: adds `shim_lie`, a shim with a reachable panic, so a
