@@ -92,12 +92,12 @@ fn fill_error_source_is_the_inner_error() {
 #[test]
 fn exhausted_and_no_such_class_display() {
   assert_eq!(
-    CheckoutError::Exhausted(SizeClass::new(2)).to_string(),
+    CheckoutError::Exhausted(SizeClass::new(2).unwrap()).to_string(),
     "size class 2 has no free slot"
   );
   assert_eq!(
-    CheckoutError::NoSuchClass(SizeClass::new(9)).to_string(),
-    "the pool has no size class 9"
+    CheckoutError::NoSuchClass(SizeClass::new(7).unwrap()).to_string(),
+    "the pool has no size class 7"
   );
 }
 

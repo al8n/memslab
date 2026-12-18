@@ -3,21 +3,29 @@
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Only it builds a lease, and it pairs
-//! every `Slot` with the pool that popped it: `SlabLease::pop` pops the `Slot`
-//! from `pool.arenas` itself, and keeps a clone of that same `Rc`.
+//! This module is a capsule (design §4). Only it builds a lease, through two
+//! builders:
+//! - `SlabLease::from_slot`, which is private to this module. Its one caller,
+//!   `SlabLease::checkout_class`, pops the `Slot` from `pool.arenas` itself and
+//!   passes that same pool, whose `Rc` the lease clones. So no caller can pair
+//!   a `Slot` with another pool;
+//! - `SlabLease::from_heap`, which takes a [`HeapParts`]: a heap buffer's raw
+//!   parts, and the `Rc` of the pool that allocated for it. Only `heap_parts`
+//!   makes one, and it is affine, so no caller can forge one or hand one
+//!   buffer to two leases.
 //!
 //! **U0, the ownership invariant.** While a lease lives, the bytes
 //! `[base, base + cap)` are its alone, and they stay allocated:
 //! - slab-backed: `base` and `cap` are the `Slot`'s pointer and length, set
-//!   together by `SlabLease::pop`. `slab/arena.rs` promises that the pointer is
+//!   together by `from_slot`. `slab/arena.rs` promises that the pointer is
 //!   valid for those bytes and that nothing else refers to them while the
 //!   `Slot` exists. The `Slot` is unique: only `Arena::pop` makes one, it is
 //!   affine, and I3 holds. The lease's `Rc` keeps alive the `PoolInner` whose
 //!   `Arenas` own the slot's arena, and an arena with a `Slot` out is never
 //!   freed (§3.3);
-//! - heap-backed: `base` and `cap` are the raw parts of a `Vec<u8>` that the
-//!   lease alone owns, from `Vec::into_raw_parts`;
+//! - heap-backed: `base` and `cap` are the raw parts of a `Vec<u8>` that
+//!   `heap_parts` took from `Vec::into_raw_parts`, and that one `HeapParts`
+//!   carried to this lease alone;
 //! - detached: the lease touches no byte.
 //!
 //! **The window invariants,** which hold between calls:
@@ -38,13 +46,14 @@
 //!   lie inside `[0, cap)` (W1), the source is initialized (W2), and `copy`
 //!   allows the overlap;
 //! - U8: `from_raw_parts_mut::<MaybeUninit<u8>>(base, min(hwm, cap))`, then
-//!   `zeroize`, in `Drop`, and the same over `[end, min(hwm, cap))` in
-//!   `into_vec`. The range is clamped to `cap`, and `Drop` or `into_vec` owns
-//!   the lease;
-//! - U9: `Vec::from_raw_parts(base, 0, cap)`, in `Drop` of a heap-backed
+//!   `zeroize`, in `wipe_if_asked`, which first refuses a detached lease, and
+//!   the same over `[end, min(hwm, cap))` in `into_vec`, which holds a
+//!   heap-backed lease. The range is clamped to `cap`, and the lease owns it;
+//! - U9: `Vec::from_raw_parts(base, 0, cap)`, in `drop_cold` for a heap-backed
 //!   lease, and `Vec::from_raw_parts(base, end, cap)` in `into_vec`. `base`
-//!   and `cap` are the raw parts of a `Vec<u8>` not yet freed, and the lease
-//!   is their one owner, until it sets its backing to detached. `[0, end)` is
+//!   and `cap` are the raw parts of a `Vec<u8>` not yet freed, which one
+//!   `HeapParts` carried from `heap_parts` to this lease, and the lease is
+//!   their one owner, until it sets its backing to detached. `[0, end)` is
 //!   initialized (W2);
 //! - U11: the exported contract of `unsafe fn commit`, whose caller vouches
 //!   for the bytes it commits. The inherent `commit` holds no `unsafe` block;
@@ -60,7 +69,7 @@
 //!
 //! | Writer | `head` | `end` | `hwm` | Why W2 holds |
 //! |---|---|---|---|---|
-//! | checkout (`pop`, `heap`) | 0 | 0 | 0 | The window is empty. |
+//! | checkout (`from_slot`, `from_heap`) | 0 | 0 | 0 | The window is empty. |
 //! | `commit(n)` (unsafe) | — | `+n`, with `n <= spare_len` | `max` | The caller vouches that `[end, end + n)` is initialized (U11). |
 //! | `fill_with` | — | `+ret.len()`, only under `commit_ok` and the capacity re-check | `max` | `ret` was a live `&mut [u8]` over `[end, end + ret.len())`. |
 //! | `extend_from_slice` | — | `+n`, with `n <= spare_len` | `max` | It wrote the bytes, through `write_copy_of_slice`. |
@@ -77,8 +86,8 @@
 //!
 //! # The wipe
 //!
-//! With `zeroize_on_return`, a lease zeroes every byte it committed,
-//! `[0, hwm)`, clamped to `cap`:
+//! When its pool has `zeroize_on_return`, a lease zeroes every byte it
+//! committed, `[0, hwm)`, clamped to `cap`:
 //! - on drop, the whole of `[0, hwm)`, before the slot returns to its arena or
 //!   the heap buffer is freed;
 //! - in `into_vec`, the stale tail `[end, hwm)` past the data it hands over;
@@ -100,8 +109,9 @@
 //!   blocks;
 //! - `memslab_canary_uninit`: `commit(n)` records `n + 1` bytes when the spare
 //!   holds them, one more than its caller vouched for;
-//! - `memslab_canary_reuse`: `Drop` reads a slot's first byte after it pushed
-//!   the slot back, which ASan reports once free slots are poisoned.
+//! - `memslab_canary_reuse`: `give_back`, the one place a slot goes back,
+//!   reads the slot's first byte after it pushed the slot back, which ASan
+//!   reports once free slots are poisoned.
 
 use core::{cell::Cell, fmt, mem, mem::MaybeUninit, ptr, ptr::NonNull, slice};
 use std::{rc::Rc, vec::Vec};
@@ -109,8 +119,8 @@ use std::{rc::Rc, vec::Vec};
 use zeroize::Zeroize;
 
 use super::{
-  arena::{Arenas, Slot},
-  pool::checkout_from,
+  arena::{Arena, Arenas, Slot},
+  pool::{checkout_from, miss},
 };
 use crate::{
   AllocFailed, BuildError, CheckoutError, FillError, HeapFallback, LeaseError, MAX_CLASSES,
@@ -245,10 +255,9 @@ pub struct SlabLease {
   hwm: u32,
   /// What `Drop` gives back.
   backing: Backing,
-  /// `ZEROIZE`, copied from the pool at checkout.
-  flags: u8,
-  /// What keeps the arenas alive. It is declared last, so it drops after
-  /// every other field.
+  /// What keeps the arenas alive, and whose settings the lease follows: its
+  /// `ZEROIZE` decides the wipe. It is declared last, so it drops after every
+  /// other field.
   pool: Rc<PoolInner>,
 }
 
@@ -262,20 +271,59 @@ enum Backing {
   Detached,
 }
 
-// One cache line: 8 (base) + 16 (the offsets) + 24 (the backing) + 1 (flags)
-// + 8 (the `Rc`) = 57, so 64 with alignment, and `base`'s niche keeps the
-// `Option` the same size (§3.4).
+/// A heap buffer for one lease to take: the raw parts of a `Vec<u8>`, and the
+/// pool that allocated for it.
+///
+/// Only [`heap_parts`] makes one, and only [`SlabLease::from_heap`] takes one.
+/// It is affine, so no two leases can take one buffer. Dropping it instead
+/// leaks the buffer, which is safe.
+#[must_use = "a dropped `HeapParts` leaks its buffer"]
+pub(crate) struct HeapParts {
+  /// The buffer's start, from `Vec::into_raw_parts`.
+  ptr: NonNull<u8>,
+  /// The buffer's real capacity, which `Vec::from_raw_parts` needs exactly.
+  cap: u32,
+  /// The pool that allocated for the buffer, so the lease's pool is the one
+  /// whose settings it was made under.
+  pool: Rc<PoolInner>,
+}
+
+// 8 (base) + 16 (the offsets) + 24 (the backing) + 8 (the `Rc`) = 56, with no
+// padding, and `base`'s niche keeps the `Option` the same size (§3.4).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<SlabLease>() == 64 && size_of::<Option<SlabLease>>() == 64);
+const _: () = assert!(size_of::<SlabLease>() == 56 && size_of::<Option<SlabLease>>() == 56);
 
 impl SlabLease {
-  /// A lease over a slot popped from `class`'s arena of `pool`, with an empty
-  /// window, or `None` when `pool` has no such class or its arena has no free
-  /// slot.
+  /// `checkout_class`: a lease over a slot popped from `class`'s arena of
+  /// `pool`, or the miss handler's heap lease or refusal.
+  ///
+  /// Both arms build the lease here, from scalars, so the hit path never
+  /// joins the cold one through memory: the miss handler returns a buffer's
+  /// parts, not a lease.
+  ///
+  /// # Errors
+  ///
+  /// What the miss handler refuses: [`CheckoutError::NoSuchClass`],
+  /// [`CheckoutError::Exhausted`] or [`CheckoutError::Alloc`].
   #[inline]
-  pub(crate) fn pop(pool: &Rc<PoolInner>, class: SizeClass) -> Option<SlabLease> {
-    let slot = pool.arenas.get(class)?.pop()?;
-    Some(SlabLease {
+  pub(crate) fn checkout_class(
+    pool: &Rc<PoolInner>,
+    class: SizeClass,
+  ) -> Result<SlabLease, CheckoutError> {
+    match pool.arenas.get(class).and_then(Arena::pop) {
+      Some(slot) => Ok(Self::from_slot(pool, slot, class)),
+      None => miss(pool, class).map(Self::from_heap),
+    }
+  }
+
+  /// A lease over `slot`, which `class`'s arena of `pool` popped, with an
+  /// empty window.
+  ///
+  /// It is private to this capsule, and its one caller passes the pool it
+  /// popped `slot` from: this is where U0 pairs each `Slot` with its pool.
+  #[inline]
+  fn from_slot(pool: &Rc<PoolInner>, slot: Slot, class: SizeClass) -> SlabLease {
+    SlabLease {
       // The window's extent comes with the pointer, from the `Slot` that
       // `Arena::pop`'s proof made.
       base: slot.ptr(),
@@ -284,44 +332,22 @@ impl SlabLease {
       cap: slot.len(),
       hwm: 0,
       backing: Backing::Slab(slot, class),
-      flags: pool.flags,
       pool: Rc::clone(pool),
-    })
+    }
   }
 
-  /// A heap-backed lease of at least `len` bytes, with an empty window.
-  ///
-  /// # Errors
-  ///
-  /// [`CheckoutError::Alloc`] when the allocator refuses, and
-  /// [`CheckoutError::Oversize`] when the buffer's capacity does not fit a
-  /// `u32`.
+  /// A heap-backed lease over `parts`, with an empty window.
   #[inline]
-  pub(crate) fn heap(pool: &Rc<PoolInner>, len: usize) -> Result<SlabLease, CheckoutError> {
-    let mut buf = Vec::<u8>::new();
-    if buf.try_reserve_exact(len).is_err() {
-      return Err(CheckoutError::Alloc(AllocFailed::new(len)));
-    }
-    let Ok(cap) = u32::try_from(buf.capacity()) else {
-      // `buf` drops here, and frees what it reserved.
-      return Err(CheckoutError::Oversize(Oversize::new(len, widen(u32::MAX))));
-    };
-    let (ptr, _, _) = buf.into_raw_parts();
-    let Some(base) = NonNull::new(ptr) else {
-      // A `Vec`'s pointer is never null. Were it, the buffer would leak,
-      // which is safe.
-      return Err(CheckoutError::Alloc(AllocFailed::new(len)));
-    };
-    Ok(SlabLease {
-      base,
+  pub(crate) fn from_heap(parts: HeapParts) -> SlabLease {
+    SlabLease {
+      base: parts.ptr,
       head: 0,
       end: 0,
-      cap,
+      cap: parts.cap,
       hwm: 0,
       backing: Backing::Heap,
-      flags: pool.flags,
-      pool: Rc::clone(pool),
-    })
+      pool: parts.pool,
+    }
   }
 
   /// The buffer's capacity, in bytes: the consumed prefix, the data and the
@@ -676,7 +702,7 @@ impl SlabLease {
       return Err(self);
     };
     self.compact();
-    if self.flags & ZEROIZE != 0 {
+    if self.pool.zeroize_on_return() {
       // Clamped to the window, which W1 makes a no-op.
       let stale = self.hwm.min(self.cap).saturating_sub(self.end);
       if let (Ok(end), Ok(stale)) = (usize::try_from(self.end), usize::try_from(stale)) {
@@ -697,9 +723,9 @@ impl SlabLease {
     };
     self.backing = Backing::Detached;
     // SAFETY: U9. `base` and `cap` are the pointer and the capacity of a
-    // `Vec<u8>`, from `into_raw_parts` in `heap`, not yet freed. This lease was
-    // their one owner, and its backing is now detached, so its drop touches no
-    // byte. `[0, end)` is initialized (W2), and `end <= cap` (W1).
+    // `Vec<u8>`, from `into_raw_parts` in `heap_parts`, not yet freed. This
+    // lease was their one owner, and its backing is now detached, so its drop
+    // touches no byte. `[0, end)` is initialized (W2), and `end <= cap` (W1).
     Ok(unsafe { Vec::from_raw_parts(self.base.as_ptr(), end, cap) })
   }
 
@@ -742,49 +768,89 @@ impl SlabLease {
 impl Drop for SlabLease {
   #[inline]
   fn drop(&mut self) {
-    if matches!(self.backing, Backing::Detached) {
+    // The common return, inline: a slot, and no wipe. Every other return is
+    // cold.
+    if matches!(self.backing, Backing::Slab(..)) && !self.pool.zeroize_on_return() {
+      self.give_back();
+    } else {
+      self.drop_cold();
+    }
+  }
+}
+
+impl SlabLease {
+  /// Returns a slab-backed lease's slot to its arena, and leaves any other
+  /// backing alone. The one place a slot goes back.
+  ///
+  /// It reads the class in place, so the class's type tells the arena lookup
+  /// that the index is in range, then takes the `Slot` out of the backing,
+  /// which becomes detached, then pushes it.
+  #[inline]
+  fn give_back(&mut self) {
+    let Backing::Slab(_, class) = self.backing else {
       return;
+    };
+    let Backing::Slab(slot, _) = mem::replace(&mut self.backing, Backing::Detached) else {
+      return;
+    };
+    #[cfg(memslab_canary_reuse)]
+    let first = slot.ptr();
+    if let Some(arena) = self.pool.arenas.get(class) {
+      arena.push(slot);
     }
-    if self.flags & ZEROIZE != 0 {
-      // Clamped to the window, which W1 makes a no-op: were `hwm` ever past
-      // `cap`, the wipe would still cover every byte the lease owns.
-      if let Ok(len) = usize::try_from(self.hwm.min(self.cap)) {
-        // SAFETY: U8. `[0, min(hwm, cap))` lies inside the window's live
-        // allocation (U0), which this lease owns alone while it drops.
-        // `MaybeUninit<u8>` needs no initialized byte, and `zeroize` reads
-        // none.
-        let committed =
-          unsafe { slice::from_raw_parts_mut(self.base.as_ptr().cast::<MaybeUninit<u8>>(), len) };
-        committed.zeroize();
-      }
+    // CANARY, under `memslab_canary_reuse` only: a read of the slot after its
+    // push, which poisoned it under `memslab_asan_poison`.
+    #[cfg(memslab_canary_reuse)]
+    {
+      // SAFETY: CANARY — deliberately unsound; see tests/canary.rs
+      let _ = unsafe { first.cast::<MaybeUninit<u8>>().as_ptr().read_volatile() };
     }
-    match mem::replace(&mut self.backing, Backing::Detached) {
-      Backing::Slab(slot, class) => {
-        #[cfg(memslab_canary_reuse)]
-        let first = slot.ptr();
-        if let Some(arena) = self.pool.arenas.get(class) {
-          arena.push(slot);
-        }
-        // CANARY, under `memslab_canary_reuse` only: a read of the slot after
-        // its push, which poisoned it under `memslab_asan_poison`.
-        #[cfg(memslab_canary_reuse)]
-        {
-          // SAFETY: CANARY — deliberately unsound; see tests/canary.rs
-          let _ = unsafe { first.cast::<MaybeUninit<u8>>().as_ptr().read_volatile() };
-        }
-      }
+  }
+
+  /// Every return but the common one: the wipe, when the pool asks for it,
+  /// before the memory goes; then the slot back to its arena, or the heap
+  /// buffer freed. A detached lease touches no byte.
+  #[cold]
+  #[inline]
+  fn drop_cold(&mut self) {
+    self.wipe_if_asked();
+    match self.backing {
+      Backing::Slab(..) => self.give_back(),
       Backing::Heap => {
+        self.backing = Backing::Detached;
         // A capacity that a `usize` cannot hold leaks the buffer, which is
         // safe. It cannot happen: it came from a `Vec`.
         if let Ok(cap) = usize::try_from(self.cap) {
           // SAFETY: U9. `base` and `cap` are the pointer and the capacity of
-          // a `Vec<u8>`, from `into_raw_parts` in `heap`, and this lease is
-          // their one owner: the backing is now detached, so nothing frees
+          // a `Vec<u8>`, from `into_raw_parts` in `heap_parts`, and this lease
+          // is their one owner: the backing is now detached, so nothing frees
           // them again. A length of 0 claims no initialized byte.
           drop(unsafe { Vec::from_raw_parts(self.base.as_ptr(), 0, cap) });
         }
       }
       Backing::Detached => {}
+    }
+  }
+
+  /// Wipes the bytes the lease committed, `[0, min(hwm, cap))`, when its pool
+  /// asks for that and the lease still owns its memory.
+  #[inline]
+  fn wipe_if_asked(&mut self) {
+    // A detached lease owns no byte: `into_vec` handed its buffer over.
+    if matches!(self.backing, Backing::Detached) || !self.pool.zeroize_on_return() {
+      return;
+    }
+    // Clamped to the window, which W1 makes a no-op: were `hwm` ever past
+    // `cap`, the wipe would still cover every byte the lease owns.
+    if let Ok(len) = usize::try_from(self.hwm.min(self.cap)) {
+      // SAFETY: U8. The backing is a slot or a heap buffer, tested above, so
+      // `[base, base + cap)` is the window's live allocation, which this lease
+      // owns alone (U0), and `[0, min(hwm, cap))` lies inside it. `&mut self`
+      // makes the slice the only reference into it. `MaybeUninit<u8>` needs no
+      // initialized byte, and `zeroize` reads none.
+      let committed =
+        unsafe { slice::from_raw_parts_mut(self.base.as_ptr().cast::<MaybeUninit<u8>>(), len) };
+      committed.zeroize();
     }
   }
 }
@@ -803,7 +869,7 @@ impl fmt::Debug for SlabLease {
       .field("end", &self.end)
       .field("cap", &self.cap)
       .field("hwm", &self.hwm)
-      .field("zeroize", &(self.flags & ZEROIZE != 0))
+      .field("zeroize", &self.pool.zeroize_on_return())
       .finish()
   }
 }
@@ -885,6 +951,36 @@ impl crate::BufLease for SlabLease {
   fn relocate(self, min_len: usize) -> Result<Self, RelocateError<Self>> {
     SlabLease::relocate(self, min_len)
   }
+}
+
+/// A heap buffer of at least `len` bytes, for one lease of `pool` to take.
+///
+/// # Errors
+///
+/// [`CheckoutError::Alloc`] when the allocator refuses, and
+/// [`CheckoutError::Oversize`] when the buffer's capacity does not fit a `u32`.
+#[inline]
+pub(crate) fn heap_parts(pool: &Rc<PoolInner>, len: usize) -> Result<HeapParts, CheckoutError> {
+  let mut buf = Vec::<u8>::new();
+  if buf.try_reserve_exact(len).is_err() {
+    return Err(CheckoutError::Alloc(AllocFailed::new(len)));
+  }
+  let Ok(cap) = u32::try_from(buf.capacity()) else {
+    // `buf` drops here, and frees what it reserved.
+    return Err(CheckoutError::Oversize(Oversize::new(len, widen(u32::MAX))));
+  };
+  let (ptr, _, _) = buf.into_raw_parts();
+  let Some(ptr) = NonNull::new(ptr) else {
+    // A `Vec`'s pointer is never null. Were it, the buffer would leak, which
+    // is safe.
+    return Err(CheckoutError::Alloc(AllocFailed::new(len)));
+  };
+  // The pool's `Rc` is cloned last, once the buffer exists.
+  Ok(HeapParts {
+    ptr,
+    cap,
+    pool: Rc::clone(pool),
+  })
 }
 
 /// A `u32` length as a `usize`. One that a `usize` cannot hold is above every
