@@ -29,12 +29,12 @@ A network driver that keeps a buffer per connection pays for it whether the conn
 
 - `LocalSlabPool` and `SlabLease`: the slab pool. Each size class is one page-aligned arena of fixed-size slots, with a `u16` free list, and a lease returns its slot when it drops. A request no class holds, or a class with no free slot, goes to the heap under the pool's `HeapFallback`. A pool and its leases are neither `Send` nor `Sync`: a pool belongs to one core.
 - `HeapBufPool` and `HeapLease`: one heap allocation per checkout. It is the baseline the slab pool is measured against, and the pool for work-stealing runtimes, whose futures need `Send` buffers.
+- `ScratchSlab`, `ScratchGuard`, `ScratchScope` and `ScratchBusy`: a reusable per-worker scratch buffer, zeroed once at construction, with bump scopes, dynamic shared borrows and an optional high-water wipe, written in safe code.
+- `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError` and `InFlightVec`: a fixed-budget, thread-local LIFO cache of pre-reserved `Vec<u8>` buffers and its leak-on-drop in-flight holder, written in safe code.
 - The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks once; `SizeClass`, `SlotId` and `ClassStats`.
 - The sealed traits `BufPool` and `BufLease`, which every pool and lease of the crate implements.
-- The errors `CheckoutError`, `LeaseError`, `FillError`, `RelocateError` and `BuildError`, and their payloads.
+- The errors `CheckoutError`, `LeaseError`, `FillError`, `RelocateError`, `BuildError`, `ScratchBusy` and `VecCacheError`, and their payloads.
 - The constants `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
-
-A scratch slab comes next.
 
 ## Examples
 
@@ -96,16 +96,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The per-worker scratch buffer, bump scopes and dynamic borrow:
+
+```rust
+use memslab::{ScratchBusy, ScratchSlab};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let mut scratch = ScratchSlab::new(4096)?.with_wipe(true);
+
+  // Exclusive bump scopes hand out disjoint slices and track the high-water
+  // mark; the next exclusive access or drop wipes `[0, mark)`.
+  {
+    let mut scope = scratch.scope();
+    let head = scope.take(16).expect("16 bytes fit");
+    head.copy_from_slice(b"0123456789abcdef");
+    assert_eq!(scope.remaining(), 4080);
+  }
+
+  // Dynamic borrows hand out a `ScratchGuard` for shared callers, and refuse
+  // a second concurrent borrow with `ScratchBusy`.
+  let mut guard = scratch.try_borrow()?;
+  assert_eq!(scratch.try_borrow().unwrap_err(), ScratchBusy);
+  let mut inner = guard.scope();
+  let piece = inner.take(8).expect("8 bytes fit");
+  assert_eq!(piece, [0; 8]);
+  Ok(())
+}
+```
+
+The fixed-budget `LocalVecCache` and `InFlightVec` holder:
+
+```rust
+use memslab::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let cfg = VecCacheConfig::new(4, 1024).with_max_capacity(2048);
+  let cache = LocalVecCache::new(cfg)?;
+
+  let mut out = cache.take().expect("cache has 4 buffers");
+  out.extend_from_slice(b"frame payload");
+
+  // Hold the buffer across an asynchronous operation; `complete` returns the
+  // same `Vec<u8>` once the operation finishes so the cache never loses a slot.
+  let in_flight = InFlightVec::new(out);
+  assert_eq!(in_flight.len(), 13);
+  assert!(!in_flight.is_empty());
+  let ptr = in_flight.as_ptr();
+
+  let done = in_flight.complete();
+  assert_eq!(done.as_ptr(), ptr);
+  assert_eq!(cache.recycle(done), Recycled::Cached);
+  assert_eq!(cache.stats().cached(), 4);
+  Ok(())
+}
+```
+
 ## Feature tiers
 
 | Item | No features | `alloc` | `std` |
 |---|---|---|---|
 | `BufPool`, `BufLease` | ✓ | ✓ | ✓ |
-| The errors and their payloads | ✓ | ✓ | ✓ |
+| Core errors and their payloads | ✓ | ✓ | ✓ |
 | `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES`, `MAX_SLOTS` | ✓ | ✓ | ✓ |
 | `PoolConfig`, `ResolvedConfig`, `ClassSpec`, `HeapFallback`, `SizeClass`, `SlotId` | ✓ | ✓ | ✓ |
 | `HeapBufPool`, `HeapLease` | | ✓ | ✓ |
 | `LocalSlabPool`, `SlabLease`, `ClassStats` | | ✓ | ✓ |
+| `ScratchSlab`, `ScratchGuard`, `ScratchScope`, `ScratchBusy` | | ✓ | ✓ |
+| `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError`, `InFlightVec` | | ✓ | ✓ |
 
 `std` is the default. `std` and `alloc` are independent: `alloc` alone gives both pools without the standard library. A configuration resolves in every tier; only `std` on Unix asks the host for its page size, and every other build takes it as 4096.
 

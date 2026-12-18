@@ -156,3 +156,26 @@ fn build_error_payload_accessors() {
     (3, 8192, 17)
   );
 }
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn scratch_busy_display() {
+  assert_eq!(
+    super::ScratchBusy.to_string(),
+    "the scratch slab is already borrowed"
+  );
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn vec_cache_error_display() {
+  let cfg = crate::VecCacheConfig::new(0, 64).with_max_capacity(32);
+  assert_eq!(
+    super::VecCacheError::Config(cfg).to_string(),
+    "a vec cache needs a nonzero count and capacity, and a cap of at least the capacity: count 0, capacity 64, cap 32"
+  );
+  assert_eq!(
+    super::VecCacheError::Alloc(AllocFailed::new(4096)).to_string(),
+    "the allocator refused 4096 bytes"
+  );
+}

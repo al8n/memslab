@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+use crate::VecCacheConfig;
 use crate::{DEFAULT_SLOT_ALIGN, MAX_CLASSES, MAX_SLOTS, SizeClass};
 
 /// Why a checkout, or the allocation a relocation needs, was refused.
@@ -369,6 +371,33 @@ impl<L> fmt::Display for RelocateError<L> {
 }
 
 impl<L: fmt::Debug> core::error::Error for RelocateError<L> {}
+
+/// Why [`ScratchSlab::try_borrow`](crate::ScratchSlab::try_borrow) was refused:
+/// a [`ScratchGuard`](crate::ScratchGuard) is already alive.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the scratch slab is already borrowed")]
+pub struct ScratchBusy;
+
+/// Why [`LocalVecCache::new`](crate::LocalVecCache::new) failed.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VecCacheError {
+  /// The configuration had a zero count, a zero capacity, or a maximum
+  /// capacity below the capacity.
+  #[error(
+    "a vec cache needs a nonzero count and capacity, and a cap of at least the capacity: count {}, capacity {}, cap {}",
+    .0.count(),
+    .0.capacity(),
+    .0.max_capacity()
+  )]
+  Config(VecCacheConfig),
+  /// The allocator refused the stack or one of the pre-reserved `Vec<u8>`
+  /// buffers.
+  #[error("the allocator refused {} bytes", .0.bytes())]
+  Alloc(AllocFailed),
+}
 
 #[cfg(test)]
 mod tests;

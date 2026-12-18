@@ -12,7 +12,10 @@
 mod counting;
 
 use counting::{Counting, Counts, measure};
-use memslab::{HeapBufPool, LocalSlabPool, PoolConfig};
+use memslab::{
+  HeapBufPool, InFlightVec, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ScratchSlab,
+  VecCacheConfig,
+};
 use memslab_bench::{
   BenchPool, Dir, HeapSubject, RX_LEN, RetainedBufs, SlabSubject, small_post, snapshot,
   steady_cycle, vm_rss_kib,
@@ -93,4 +96,57 @@ fn main() {
   ));
   assert!(slab_pair == 0.0, "a slab steady-state pair allocated");
   assert!(!slab_copied, "the slab's heap-backed hand-off copied");
+
+  let mut scratch = ScratchSlab::new(32 << 10).expect("32 KiB scratch builds");
+  {
+    let mut scope = scratch.scope();
+    scope.take(1024).expect("1 KiB fits").fill(0x5A);
+  }
+  let ((), scratch_counts) = measure(|| {
+    for _ in 0..TIMES {
+      let mut scope = scratch.scope();
+      scope.take(1024).expect("1 KiB fits").fill(0x5A);
+    }
+  });
+  let scratch_allocs = scratch_counts.allocs as f64 / TIMES as f64;
+  let scratch_frees = scratch_counts.deallocs as f64 / TIMES as f64;
+  println!("scratch: allocs/frees per scope+take {scratch_allocs:.2}/{scratch_frees:.2}");
+  assert!(
+    scratch_counts.allocs == 0 && scratch_counts.deallocs == 0 && scratch_counts.reallocs == 0,
+    "scratch steady state allocated"
+  );
+
+  let vec_cache = LocalVecCache::new(VecCacheConfig::new(4, 16_384)).expect("vec cache builds");
+  {
+    let mut v = vec_cache.take().expect("vec available");
+    v.extend_from_slice(&[0x5A; 1024]);
+    let held = InFlightVec::new(v);
+    assert_eq!(vec_cache.recycle(held.complete()), Recycled::Cached);
+  }
+  let ((), cache_counts) = measure(|| {
+    for _ in 0..TIMES {
+      let mut v = vec_cache.take().expect("vec available");
+      v.extend_from_slice(&[0x5A; 1024]);
+      let held = InFlightVec::new(v);
+      assert_eq!(vec_cache.recycle(held.complete()), Recycled::Cached);
+    }
+  });
+  let cache_allocs = cache_counts.allocs as f64 / TIMES as f64;
+  let cache_frees = cache_counts.deallocs as f64 / TIMES as f64;
+  println!("vec_cache: allocs/frees per take+recycle {cache_allocs:.2}/{cache_frees:.2}");
+  assert!(
+    cache_counts.allocs == 0 && cache_counts.deallocs == 0 && cache_counts.reallocs == 0,
+    "vec_cache steady state allocated"
+  );
+
+  let ((), vec_counts) = measure(|| {
+    for _ in 0..TIMES {
+      let mut v = Vec::with_capacity(std::hint::black_box(16_384));
+      v.extend_from_slice(std::hint::black_box(&[0x5A; 1024]));
+      drop(std::hint::black_box(v));
+    }
+  });
+  let vec_allocs = vec_counts.allocs as f64 / TIMES as f64;
+  let vec_frees = vec_counts.deallocs as f64 / TIMES as f64;
+  println!("vec_per_call: allocs/frees per op {vec_allocs:.2}/{vec_frees:.2}");
 }

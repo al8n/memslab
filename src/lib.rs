@@ -76,6 +76,11 @@ mod slab;
 #[allow(unsafe_code)]
 mod sanitize;
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod scratch;
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod vec_cache;
+
 pub use config::{ClassSpec, HeapFallback, PoolConfig, ResolvedConfig, SizeClass, SlotId};
 pub use error::{
   AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
@@ -83,7 +88,13 @@ pub use error::{
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use error::{ScratchBusy, VecCacheError};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use heap::{HeapBufPool, HeapLease};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use scratch::{ScratchGuard, ScratchScope, ScratchSlab};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[doc(hidden)]
 pub use slab::__build_arenas_and_drop;
@@ -91,6 +102,9 @@ pub use slab::__build_arenas_and_drop;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use slab::{ClassStats, LocalSlabPool, SlabLease};
 pub use traits::{BufLease, BufPool};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use vec_cache::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig, VecCacheStats};
 
 #[cfg(test)]
 mod tests;
