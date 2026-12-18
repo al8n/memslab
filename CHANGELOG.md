@@ -8,3 +8,8 @@
 - The sealed traits `BufPool` and `BufLease`, which every pool and lease of the crate implements.
 - The errors `CheckoutError`, `LeaseError`, `FillError` and `RelocateError`, and the payloads `Oversize`, `AllocFailed`, `NoSpace` and `Underflow`.
 - The constants `MIN_POOLED_LEN` and `DEFAULT_MAX_HEAP_LEN`.
+- `LocalSlabPool` and `SlabLease`, behind `alloc` or `std`: the slab pool, one page-aligned arena of fixed-size slots per size class, and its lease. The pool checks out by size or by class, falls back to the heap under its `HeapFallback`, and reports `ClassStats` per class. The lease has `HeapLease`'s window, and adds `slot`, `is_heap`, `as_ptr`, `as_mut_ptr`, `into_vec` for a heap-backed lease, and `to_vec`.
+- The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks; `SizeClass` and `SlotId`.
+- `BuildError`, and its payloads `TooManyClasses`, `BadAlign` and `ClassFault`; `CheckoutError::Exhausted` and `CheckoutError::NoSuchClass`.
+- The constants `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
+- The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size.
