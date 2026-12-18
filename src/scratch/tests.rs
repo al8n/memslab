@@ -1,4 +1,5 @@
 use core::mem;
+use std::format;
 
 use super::{ScratchGuard, ScratchScope, ScratchSlab};
 use crate::ScratchBusy;
@@ -199,7 +200,7 @@ fn debug_prints_no_byte() {
   let guard_dbg = format!("{guard:?}");
   drop(guard);
   let mut scope = slab.scope();
-  let _ = scope.take(12).unwrap().copy_from_slice(SECRET);
+  scope.take(12).unwrap().copy_from_slice(SECRET);
   let scope_dbg = format!("{scope:?}");
 
   for text in [&slab_dbg, &guard_dbg, &scope_dbg] {

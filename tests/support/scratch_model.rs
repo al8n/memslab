@@ -204,7 +204,7 @@ impl ScratchModel {
     if self.s0_clean && guard.iter().any(|&b| b != 0) {
       return Err("S0 violated in try_borrow".into());
     }
-    if &*guard != &self.buf[..] {
+    if *guard != self.buf[..] {
       return Err("guard deref mismatch on borrow".into());
     }
 
@@ -246,7 +246,7 @@ impl ScratchModel {
       }
     }
 
-    if read_deref && &*guard != &self.buf[..] {
+    if read_deref && *guard != self.buf[..] {
       return Err("guard deref mismatch after scopes".into());
     }
 
