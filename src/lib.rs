@@ -76,7 +76,13 @@ mod slab;
 #[allow(unsafe_code)]
 mod sanitize;
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+mod scratch;
+
 pub use config::{ClassSpec, HeapFallback, PoolConfig, ResolvedConfig, SizeClass, SlotId};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use error::ScratchBusy;
 pub use error::{
   AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
   Oversize, RelocateError, TooManyClasses, Underflow,
@@ -84,6 +90,9 @@ pub use error::{
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub use heap::{HeapBufPool, HeapLease};
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+pub use scratch::{ScratchGuard, ScratchScope, ScratchSlab};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[doc(hidden)]
 pub use slab::__build_arenas_and_drop;

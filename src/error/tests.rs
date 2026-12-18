@@ -156,3 +156,12 @@ fn build_error_payload_accessors() {
     (3, 8192, 17)
   );
 }
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
+fn scratch_busy_display() {
+  assert_eq!(
+    super::ScratchBusy.to_string(),
+    "the scratch slab is already borrowed"
+  );
+}

@@ -370,5 +370,12 @@ impl<L> fmt::Display for RelocateError<L> {
 
 impl<L: fmt::Debug> core::error::Error for RelocateError<L> {}
 
+/// Why [`ScratchSlab::try_borrow`](crate::ScratchSlab::try_borrow) was refused:
+/// a [`ScratchGuard`](crate::ScratchGuard) is already alive.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the scratch slab is already borrowed")]
+pub struct ScratchBusy;
+
 #[cfg(test)]
 mod tests;
