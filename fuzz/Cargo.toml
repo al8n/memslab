@@ -35,5 +35,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "scratch_scope"
+path = "fuzz_targets/scratch_scope.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: a workspace of its own, so no build of memslab compiles it.
 [workspace]
