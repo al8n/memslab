@@ -93,6 +93,10 @@ jobs:
         tool: cargo-hack
     - name: Apply clippy lints
       run: cargo hack clippy --feature-powerset --no-deps --all-targets -- -D warnings
+    # `--all-targets` selects only `test = true` targets, which leaves out
+    # the forget binary.
+    - name: Apply clippy lints to the forget binary
+      run: cargo clippy --all-features --no-deps --test forget -- -D warnings
 
   # Builds the library in every feature combination: `std` and `alloc` are
   # independent tiers, so the powerset reaches `alloc` without `std`.
@@ -184,6 +188,18 @@ jobs:
         set -euo pipefail
         log="$(mktemp)"
         cargo test --all-features --tests 2>&1 | tee "$log"
+        bash ci/require_tests.sh "$log"
+    # The leak paths leak by design (`tests/forget.rs`, `test = false`, and
+    # the arena's leak branch under `memslab_leak_tests`), so they run here,
+    # in a step of their own.
+    - name: tests, the leak paths
+      shell: bash
+      env:
+        RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        cargo test --all-features --lib --test forget -- leak_ 2>&1 | tee "$log"
         bash ci/require_tests.sh "$log"
     - name: doctests
       shell: bash
@@ -319,6 +335,18 @@ jobs:
             ${{ runner.os }}-miri-sb-${{ matrix.target }}-
       - name: Miri, Stacked Borrows
         run: bash ci/miri_sb.sh "${{ matrix.target }}"
+      # The leak paths, on every target, with leak checks off: they leak by
+      # design.
+      - name: The leak paths under miri
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-ignore-leaks
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo miri test --target ${{ matrix.target }} --lib --test forget -- leak_ 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
       # miri refuses the canary's 257-byte slice as it is built, before any
       # read: `constructing invalid value of type &[u8]: encountered a
       # dangling reference (going beyond the bounds of its allocation)`, under
@@ -331,7 +359,7 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the over-read canary under miri"
           'Undefined Behavior' 'going beyond the bounds of its allocation'
-          -- cargo miri test --target ${{ matrix.target }} --test canary full_window_checksum
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact full_window_checksum
       # The fold reads the ninth byte, which nothing wrote: `reading memory at
       # ALLOC[0x8..0x9], but memory is uninitialized at [0x8..0x9], and this
       # operation requires initialized memory`, under both borrow models.
@@ -343,7 +371,54 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the uninit canary under miri"
           'Undefined Behavior' 'but memory is uninitialized'
-          -- cargo miri test --target ${{ matrix.target }} --test canary committed_bytes_branch
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact committed_bytes_branch
+      # The slab canaries of `tests/canary.rs`, each selected with `--exact`.
+      # Their slot is their arena's last, which on x86_64 Linux's 4 KiB page
+      # ends the allocation: the over-read's diagnostic is the heap's.
+      - name: The slab over-read canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the slab over-read canary under miri"
+          'Undefined Behavior' 'going beyond the bounds of its allocation'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_full_window_checksum
+      - name: The slab uninit canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the slab uninit canary under miri"
+          'Undefined Behavior' 'but memory is uninitialized'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_committed_bytes_branch
+      # `pop` leases slot 0 twice, and the second lease's slot-sized reborrow
+      # pops the first's tag: `trying to retag from <TAG> for Unique permission
+      # at ALLOC[..], but that tag does not exist in the borrow stack for this
+      # location`.
+      - name: The alias canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_alias
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the alias canary under miri"
+          'Undefined Behavior' 'but that tag does not exist in the borrow stack for this location'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_double_lease_writes
+      # The full lease's slot-sized tag does not cover its live neighbour's
+      # first byte: `trying to retag from <TAG> for SharedReadOnly permission at
+      # ALLOC[..], but that tag does not exist in the borrow stack for this
+      # location`.
+      - name: The cross-slot canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_cross_slot
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the cross-slot canary under miri"
+          'Undefined Behavior' 'but that tag does not exist in the borrow stack for this location'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_neighbour_checksum
 
   # The same as `miri-sb`, under Tree Borrows.
   miri-tb:
@@ -373,6 +448,18 @@ jobs:
             ${{ runner.os }}-miri-tb-${{ matrix.target }}-
       - name: Miri, Tree Borrows
         run: bash ci/miri_tb.sh "${{ matrix.target }}"
+      # The leak paths, on every target, with leak checks off: they leak by
+      # design.
+      - name: The leak paths under miri
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows -Zmiri-ignore-leaks
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo miri test --target ${{ matrix.target }} --lib --test forget -- leak_ 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
       # miri refuses the canary's 257-byte slice as it is built, before any
       # read: `constructing invalid value of type &[u8]: encountered a
       # dangling reference (going beyond the bounds of its allocation)`, under
@@ -385,7 +472,7 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the over-read canary under miri"
           'Undefined Behavior' 'going beyond the bounds of its allocation'
-          -- cargo miri test --target ${{ matrix.target }} --test canary full_window_checksum
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact full_window_checksum
       # The fold reads the ninth byte, which nothing wrote: `reading memory at
       # ALLOC[0x8..0x9], but memory is uninitialized at [0x8..0x9], and this
       # operation requires initialized memory`, under both borrow models.
@@ -397,7 +484,60 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the uninit canary under miri"
           'Undefined Behavior' 'but memory is uninitialized'
-          -- cargo miri test --target ${{ matrix.target }} --test canary committed_bytes_branch
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact committed_bytes_branch
+      # The slab canaries of `tests/canary.rs`, each selected with `--exact`.
+      # Their slot is their arena's last, which on x86_64 Linux's 4 KiB page
+      # ends the allocation: the over-read's diagnostic is the heap's.
+      - name: The slab over-read canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the slab over-read canary under miri"
+          'Undefined Behavior' 'going beyond the bounds of its allocation'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_full_window_checksum
+      - name: The slab uninit canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the slab uninit canary under miri"
+          'Undefined Behavior' 'but memory is uninitialized'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_committed_bytes_branch
+      # Under Tree Borrows, the second lease's reborrow of slot 0 is a foreign
+      # access to the first's: `reborrow through <TAG> at ALLOC[..] is
+      # forbidden`.
+      - name: The alias canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_alias
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the alias canary under miri"
+          'Undefined Behavior' 'is forbidden'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_double_lease_writes
+      # Recorded, not required: Tree Borrows reports the cross-slot read only
+      # once the neighbour has been written, which this carrier does. Pinned
+      # locally on 2026-12-18: reported, `reborrow through <TAG> at ALLOC[..]
+      # is forbidden`.
+      - name: The cross-slot canary under miri (RECORDED)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_cross_slot
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: |
+          set +e
+          log="$(mktemp)"
+          cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_neighbour_checksum > "$log" 2>&1
+          if grep -qF 'Undefined Behavior' "$log"; then
+            echo "cross-slot under Tree Borrows: reported"
+          else
+            echo "cross-slot under Tree Borrows: not reported"
+          fi
+          exit 0
 
   # ASan, with leak detection, LSan and MSan over every test binary
   # (`ci/sanitizer.sh`), then each canary under the sanitizer that must report
@@ -425,6 +565,19 @@ jobs:
           rustup default nightly
       - name: ASan, LSan and MSan
         run: bash ci/sanitizer.sh
+      # The leak paths under ASan, with free slots poisoned and leak
+      # detection off: they leak by design. LSan has no step, since it reports
+      # only leaks.
+      - name: The leak paths under ASan
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=0
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_asan_poison --cfg memslab_leak_tests
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --target x86_64-unknown-linux-gnu --all-features --lib --test forget -- leak_ 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
       # compiler-rt names an access in a heap block's right redzone
       # `heap-buffer-overflow`, and prints it as `READ of size 1`.
       - name: The over-read canary under ASan (MUST FAIL)
@@ -434,14 +587,43 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the over-read canary under ASan"
           'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
-          -- cargo test --target x86_64-unknown-linux-gnu --test canary full_window_checksum
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact full_window_checksum
       - name: The uninit canary under MSan (MUST FAIL)
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_canary_uninit
         run: >-
           bash ci/must_fail.sh "the uninit canary under MSan"
           'WARNING: MemorySanitizer: use-of-uninitialized-value'
-          -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary committed_bytes_branch
+          -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary -- --exact committed_bytes_branch
+      # The slab's arena is one 4096-byte block, and its full slot is its last,
+      # so the byte past the window is in the block's right redzone.
+      - name: The slab over-read canary under ASan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_canary_overread
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: >-
+          bash ci/must_fail.sh "the slab over-read canary under ASan"
+          'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
+      # With free slots poisoned, the return's read of the slot it has just
+      # pushed is a read of poisoned memory.
+      - name: The reuse canary under ASan, with poison (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_asan_poison --cfg memslab_canary_reuse
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: >-
+          bash ci/must_fail.sh "the reuse canary under ASan"
+          'ERROR: AddressSanitizer: use-after-poison' 'READ of size 1'
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_read_after_return
+      # MSan runs with no rustix cfg; `--cfg rustix_use_libc` is the
+      # recorded fallback, if this run reports inside rustix.
+      - name: The slab uninit canary under MSan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_canary_uninit
+        run: >-
+          bash ci/must_fail.sh "the slab uninit canary under MSan"
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
 
   # memcheck over the release test binaries, which are the optimised code a
   # caller ships. cargo runs each test binary through the runner it is given for
@@ -484,6 +666,18 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
             cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      # The leak paths under memcheck, with leak checks off: they leak by
+      # design.
+      - name: The leak paths under memcheck
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind --tool=memcheck --error-exitcode=1 --leak-check=no --track-origins=yes" \
+            cargo test --release --target x86_64-unknown-linux-gnu --lib --test forget -- leak_ 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
       # The over-read reads the byte at offset 256 of a 256-byte block, which
       # memcheck reports as `Invalid read of size 1` at an address `0 bytes
       # after a block of size 256 alloc'd`.
@@ -495,7 +689,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
             bash ci/must_fail.sh "the over-read canary under memcheck" \
             'Invalid read of size 1' '0 bytes after a block of size 256' \
-            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary full_window_checksum
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact full_window_checksum
       - name: The uninit canary under memcheck (MUST FAIL)
         shell: bash
         env:
@@ -504,7 +698,28 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
             bash ci/must_fail.sh "the uninit canary under memcheck" \
             'Conditional jump or move depends on uninitialised value(s)' \
-            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary committed_bytes_branch
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact committed_bytes_branch
+      # The slab's arena is one 4096-byte block on the 4 KiB-page runner, and
+      # its full slot is its last: memcheck prints the size with a thousands
+      # separator.
+      - name: The slab over-read canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the slab over-read canary under memcheck" \
+            'Invalid read of size 1' '0 bytes after a block of size 4,096' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
+      - name: The slab uninit canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the slab uninit canary under memcheck" \
+            'Conditional jump or move depends on uninitialised value(s)' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
 
   # The cargo-fuzz targets in `fuzz/`: `heap_ops` drives `HeapBufPool` and
   # `HeapLease` against a model. cargo-fuzz builds under AddressSanitizer, so a
@@ -537,9 +752,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      # Free slab slots are poisoned, so `lease_ops` reaches a read of a free
+      # slot as an ASan report; the cfg is harmless for `heap_ops`.
       - name: Every fuzz target, for its budget
         working-directory: fuzz
         shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_asan_poison
         run: |
           set -euo pipefail
           targets="$(cargo fuzz list)"
@@ -568,6 +787,23 @@ jobs:
           bash ../ci/must_fail.sh "the over-read canary under cargo-fuzz" \
             'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
             -- cargo fuzz run heap_ops "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
+      # The seed is `lease_ops`'s canary input: no wipe, `Never`,
+      # `checkout(16384)`, which is class 2's one slot, the last of its arena,
+      # then an extend of 16384 bytes, which fills the window. Slots are not
+      # poisoned here: the byte read is past the arena, which ASan names
+      # `heap-buffer-overflow`.
+      - name: The slab over-read canary under cargo-fuzz (MUST FAIL)
+        working-directory: fuzz
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+        run: |
+          seed="$RUNNER_TEMP/slab-canary-seed"
+          mkdir -p "$seed"
+          printf '\x00\x00\x00\x00\x40\x02\x00\x40' > "$seed/input"
+          bash ../ci/must_fail.sh "the slab over-read canary under cargo-fuzz" \
+            'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
+            -- cargo fuzz run lease_ops "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
       - name: Upload the crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -577,12 +813,13 @@ jobs:
           if-no-files-found: ignore
 
   # The link-time half of the panic-freedom contract. `no-panic-shims/` wraps
-  # each `HeapBufPool` and `HeapLease` operation in a `#[no_panic]` shim, and
-  # feeds every shim its arguments through `black_box`. A shim that keeps a
-  # panic edge after optimization refers to a symbol nothing defines, so the
-  # release link fails and names the shim. The proof rests on LLVM inferring
-  # `nounwind` for its copy of each `#[inline]` method and of each generic it
-  # reaches; it is linked with the release profile's own LTO and with fat LTO.
+  # each `HeapBufPool`, `HeapLease`, `LocalSlabPool` and `SlabLease` operation
+  # in a `#[no_panic]` shim, and feeds every shim its arguments through
+  # `black_box`. A shim that keeps a panic edge after optimization refers to a
+  # symbol nothing defines, so the release link fails and names the shim. The
+  # proof rests on LLVM inferring `nounwind` for its copy of each `#[inline]`
+  # method and of each generic it reaches; it is linked with the release
+  # profile's own LTO and with fat LTO.
   #
   # A clean link says nothing about a shim the linker never saw: one never
   # called, folded to a constant, or deleted as dead passes with an empty
@@ -638,6 +875,7 @@ jobs:
           bash ci/must_fail.sh "the lie shim's release link"
           'ERROR[no-panic]: detected panic in function `shim_lie`'
           -- cargo build --release -p no-panic-shims --features lie
+          --config 'profile.release.package.no-panic-shims.codegen-units=1'
       - name: The lie shim does not link (release, fat LTO) (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
@@ -646,6 +884,7 @@ jobs:
           bash ci/must_fail.sh "the lie shim's fat-LTO release link"
           'ERROR[no-panic]: detected panic in function `shim_lie`'
           -- cargo build --release -p no-panic-shims --features lie
+          --config 'profile.release.package.no-panic-shims.codegen-units=1'
 
   # The bench crate compiles, lints clean, and runs one quick pass of each
   # bench. Timings belong to the owner's rig, not to a shared runner.
@@ -677,6 +916,42 @@ jobs:
         run: cargo bench -p memslab-bench --bench b1_small_post -- --quick
       - name: b3_idle_active, one quick pass
         run: cargo bench -p memslab-bench --bench b3_idle_active -- --quick
+      - name: b2_snapshots, one quick pass
+        run: cargo bench -p memslab-bench --bench b2_snapshots -- --quick
+      # The deterministic half of the bench report: allocations per operation,
+      # B2's copy flag and its VmRSS. It fails if a slab steady-state pair
+      # allocates, or if a heap-backed hand-off copies.
+      - name: counts, every subject's allocations
+        run: cargo bench -p memslab-bench --bench counts
+      - name: b3_idle_active, the full run
+        run: cargo bench -p memslab-bench --bench b3_idle_active -- --full
+      # G1: callgrind's instructions for one `checkout_class` and return pair,
+      # read over 100 000 pairs. The step fails when valgrind does not install,
+      # the pair binary is missing, or callgrind gives no total, and never on
+      # the number itself. Each pipe's last command reads all of its input, so
+      # no SIGPIPE fails a step that holds a reading.
+      - name: G1, instructions per pair under callgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          ldd --version | sed -n 1p
+          exe="$(cargo bench -p memslab-bench --bench pair --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "pair" and .executable != null) | .executable' \
+            | tail -1)"
+          if [ -z "$exe" ]; then
+            echo "::error::cargo reported no executable for the pair bench"
+            exit 1
+          fi
+          valgrind --tool=callgrind --callgrind-out-file=cg.out \
+            --toggle-collect='*g1_checkout_class_and_return*' "$exe" 100000
+          total="$(callgrind_annotate cg.out | awk '/PROGRAM TOTALS/ && !seen { gsub(",", "", $1); print $1; seen = 1 }')"
+          if [ -z "$total" ]; then
+            echo "::error::callgrind_annotate printed no total"
+            exit 1
+          fi
+          echo "G1: $((total / 100000)) instructions per pair (budget 64)"
 
   # What crates.io would receive: the file list, which `include` in
   # `Cargo.toml` decides, then a dry-run publish, which builds the packaged

@@ -7,6 +7,9 @@
 #   that ran no test.
 # - The AddressSanitizer run keeps leak detection on, and sets only
 #   `detect_odr_violation=0`. The separate LeakSanitizer run stays.
+# - The AddressSanitizer run sets `--cfg memslab_asan_poison`, so free slab
+#   slots are poisoned, and an access to one is reported (design §4, U12).
+#   LeakSanitizer cannot take the cfg: it lacks the ASan runtime.
 # - The MemorySanitizer run tracks origins.
 # - Every `RUSTFLAGS` starts with `-Dwarnings`.
 # - `set -euo pipefail` replaces `set -ex`, so a run that fails inside its
@@ -21,7 +24,8 @@ TARGET="x86_64-unknown-linux-gnu"
 
 echo "::group::AddressSanitizer, with leak detection"
 log="$(mktemp)"
-ASAN_OPTIONS="detect_odr_violation=0" RUSTFLAGS="-Dwarnings -Zsanitizer=address" \
+ASAN_OPTIONS="detect_odr_violation=0" \
+  RUSTFLAGS="-Dwarnings -Zsanitizer=address --cfg memslab_asan_poison" \
   cargo test --tests --target "$TARGET" --all-features 2>&1 | tee "$log"
 bash ci/require_tests.sh "$log"
 echo "::endgroup::"
