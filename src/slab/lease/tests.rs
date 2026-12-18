@@ -1,10 +1,10 @@
 use core::mem::MaybeUninit;
 use std::{format, panic, rc::Rc, vec, vec::Vec};
 
-use super::{PoolInner, SlabLease};
+use super::{PoolInner, SlabLease, heap_parts};
 use crate::{
-  BufLease, BufPool, ClassSpec, FillError, LeaseError, LocalSlabPool, NoSpace, PoolConfig,
-  SizeClass, SlotId, Underflow,
+  BufLease, BufPool, CheckoutError, ClassSpec, FillError, LeaseError, LocalSlabPool, NoSpace,
+  PoolConfig, SizeClass, SlotId, Underflow,
 };
 
 /// The shared core of a pool with `classes`, wiping on return if `zeroize`.
@@ -26,9 +26,22 @@ fn c0() -> SizeClass {
   SizeClass::new(0)
 }
 
+/// `checkout_class`'s hit path alone: a lease over a slot of `class`, or
+/// `None` when `inner` has no such class or no free slot.
+fn pop(inner: &Rc<PoolInner>, class: SizeClass) -> Option<SlabLease> {
+  let slot = inner.arenas.get(class)?.pop()?;
+  Some(SlabLease::from_slot(inner, slot, class))
+}
+
+/// A heap-backed lease of at least `len` bytes, built as the fallbacks build
+/// one.
+fn heap(inner: &Rc<PoolInner>, len: usize) -> Result<SlabLease, CheckoutError> {
+  heap_parts(inner, len).map(SlabLease::from_heap)
+}
+
 /// A lease of class 0.
 fn lease(inner: &Rc<PoolInner>) -> SlabLease {
-  SlabLease::pop(inner, c0()).unwrap()
+  pop(inner, c0()).unwrap()
 }
 
 /// A lease of class 0 of `two()`'s kind whose data is `bytes`, with its pool.
@@ -57,12 +70,12 @@ fn pop_gives_an_empty_window_over_the_slot() {
 #[test]
 fn pop_of_a_missing_class_or_an_empty_arena_is_none() {
   let pool = two();
-  assert!(SlabLease::pop(&pool, SizeClass::new(5)).is_none());
+  assert!(pop(&pool, SizeClass::new(5)).is_none());
   let one = inner(&[ClassSpec::new(4096, 1)], false);
   let first = lease(&one);
-  assert!(SlabLease::pop(&one, c0()).is_none());
+  assert!(pop(&one, c0()).is_none());
   drop(first);
-  assert!(SlabLease::pop(&one, c0()).is_some());
+  assert!(pop(&one, c0()).is_some());
 }
 
 #[test]
@@ -297,7 +310,7 @@ fn drop_returns_the_slot_to_its_arena() {
 #[test]
 fn heap_backed_lease_has_its_vecs_capacity() {
   let inner = two();
-  let mut h = SlabLease::heap(&inner, 5000).unwrap();
+  let mut h = heap(&inner, 5000).unwrap();
   assert!(h.is_heap());
   assert_eq!(h.slot(), None);
   assert_eq!(h.capacity(), 5000);
@@ -314,7 +327,7 @@ fn heap_backed_lease_has_its_vecs_capacity() {
 #[test]
 fn heap_lease_of_zero_bytes_is_sound() {
   let inner = two();
-  let mut h = SlabLease::heap(&inner, 0).unwrap();
+  let mut h = heap(&inner, 0).unwrap();
   assert_eq!(h.capacity(), 0);
   assert!(h.data().is_empty());
   assert_eq!(
@@ -372,7 +385,7 @@ fn debug_prints_no_bytes() {
     "SlabLease { backing: \"slab\", slot: Some((SizeClass(0), SlotId(0))), head: 0, end: 6, \
      cap: 4096, hwm: 6, zeroize: false }"
   );
-  let h = SlabLease::heap(&inner, 5000).unwrap();
+  let h = heap(&inner, 5000).unwrap();
   assert_eq!(
     format!("{h:?}"),
     "SlabLease { backing: \"heap\", slot: None, head: 0, end: 0, cap: 5000, hwm: 0, zeroize: \
