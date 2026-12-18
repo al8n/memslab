@@ -304,8 +304,9 @@ impl Arena {
     if id >= self.slots {
       return false;
     }
-    // A `u16` times a `u32` fits a `u64`, and the conversion is the identity
-    // on 64-bit targets, so neither step can refuse here.
+    // A `u16` times a `u32` fits a `u64`. After the id bound above, `off` is
+    // below `layout.size()`, which is a `usize`, so the conversion cannot
+    // refuse on any target.
     let off = u64::from(id)
       .checked_mul(u64::from(self.slot_size))
       .and_then(|off| usize::try_from(off).ok());

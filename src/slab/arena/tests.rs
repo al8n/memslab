@@ -145,6 +145,26 @@ fn pop_at_the_largest_stack() {
   assert!(a.is_full());
 }
 
+/// `pop`'s index is `usize::from(top).wrapping_sub(1)`: on an empty stack it
+/// is `usize::MAX`, not a `u16` that wrapped to 65 535. The stack here has
+/// 65 536 cells, the most a `u16` `top` can index, so cell 65 535 exists and
+/// holds a valid id; a `u16` subtraction would find it and hand out a slot.
+#[test]
+fn pop_on_an_empty_stack_refuses_at_full_width() {
+  let mut a = arena(1, u16::MAX);
+  // The 65 536th cell, which no real arena has: only a `u16`-wrapped index
+  // can reach it.
+  a.free.push(core::cell::Cell::new(0));
+  assert_eq!(a.free.len(), 65_536);
+  a.top.set(0);
+  assert!(a.pop().is_none());
+  assert!(a.pop().is_none());
+  assert_eq!(a.free(), 0);
+  // Every id home again, so the arena is freed when it drops.
+  a.top.set(u16::MAX);
+  assert!(a.is_full());
+}
+
 #[test]
 fn push_refuses_a_slot_from_another_arena() {
   let x = arena(4096, 2);
