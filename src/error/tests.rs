@@ -1,8 +1,10 @@
 use std::string::ToString;
 
 use super::{
-  AllocFailed, CheckoutError, FillError, LeaseError, NoSpace, Oversize, RelocateError, Underflow,
+  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
+  Oversize, RelocateError, TooManyClasses, Underflow,
 };
+use crate::SizeClass;
 
 #[test]
 fn oversize_display_and_accessors() {
@@ -85,4 +87,72 @@ fn fill_error_source_is_the_inner_error() {
   let source = inner.source().expect("`Inner` has its error as the source");
   assert_eq!(source.to_string(), "boom");
   assert!(FillError::<Boom>::Detached.source().is_none());
+}
+
+#[test]
+fn exhausted_and_no_such_class_display() {
+  assert_eq!(
+    CheckoutError::Exhausted(SizeClass::new(2)).to_string(),
+    "size class 2 has no free slot"
+  );
+  assert_eq!(
+    CheckoutError::NoSuchClass(SizeClass::new(9)).to_string(),
+    "the pool has no size class 9"
+  );
+}
+
+#[test]
+fn build_error_display() {
+  let cases = [
+    (
+      BuildError::NoClasses,
+      "the configuration resolves to no size class",
+    ),
+    (
+      BuildError::TooManyClasses(TooManyClasses::new(9)),
+      "9 size classes, above the limit of 8",
+    ),
+    (
+      BuildError::SlotAlign(BadAlign::new(3000)),
+      "slot alignment 3000 is not a power of two of at least 4096",
+    ),
+    (
+      BuildError::SlotSize(ClassFault::new(0, 0, 1)),
+      "class 0: slot size 0 is zero, or rounds up past u32::MAX",
+    ),
+    (
+      BuildError::SlotNotAligned(ClassFault::new(1, 5000, 2)),
+      "class 1: slot size 5000 is not a multiple of the slot alignment",
+    ),
+    (
+      BuildError::SlotCount(ClassFault::new(2, 4096, 0)),
+      "class 2: 0 slots, outside 1 to 32768",
+    ),
+    (
+      BuildError::ClassOrder(ClassFault::new(1, 4096, 2)),
+      "class 1: slot size 4096 is not above the class before it",
+    ),
+    (
+      BuildError::ArenaTooLarge(ClassFault::new(0, 1_048_576, 4096)),
+      "class 0: 4096 slots of 1048576 bytes exceed isize::MAX",
+    ),
+    (
+      BuildError::Alloc(ClassFault::new(0, 4096, 2)),
+      "class 0: the allocator refused 2 slots of 4096 bytes",
+    ),
+  ];
+  for (error, display) in cases {
+    assert_eq!(error.to_string(), display);
+  }
+}
+
+#[test]
+fn build_error_payload_accessors() {
+  assert_eq!(TooManyClasses::new(9).given(), 9);
+  assert_eq!(BadAlign::new(3000).align(), 3000);
+  let fault = ClassFault::new(3, 8192, 17);
+  assert_eq!(
+    (fault.position(), fault.slot_size(), fault.slots()),
+    (3, 8192, 17)
+  );
 }
