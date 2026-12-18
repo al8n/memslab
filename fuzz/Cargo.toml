@@ -21,5 +21,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "lease_ops"
+path = "fuzz_targets/lease_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_build"
+path = "fuzz_targets/config_build.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: a workspace of its own, so no build of memslab compiles it.
 [workspace]

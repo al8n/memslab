@@ -1,0 +1,152 @@
+//! `PoolConfig::resolve` against the model of
+//! `tests/support/resolve_model.rs`, and `LocalSlabPool::from_resolved` over
+//! what resolves, for configurations libFuzzer writes.
+//!
+//! - Byte 0: the list length, `b % 12`: 0 to 10 classes, or 11 for no list,
+//!   the default set.
+//! - Byte 1: the slot alignment: `1 << (b % 64)` when `b < 64`, and
+//!   `usize::from(b) * 1000` otherwise.
+//! - Byte 2: bit 0 turns the wipe on; bits 1 and 2 pick the fallback.
+//! - Byte 3: `max_heap_len`, as `u32::from(b) << 12`.
+//! - Then 7 bytes per class: the kind (bit 0 set: `at_least`), the slot size
+//!   as a `u32` LE, and the slot count as a `u16` LE.
+//!
+//! `resolve()` must equal the model: the classes, or the refusal and its
+//! payload. A configuration that resolves, and whose arenas, each rounded up
+//! to the arena alignment, total at most 64 MiB, is built, which must
+//! succeed. Each class then serves a checkout of its own capacity, and
+//! `class_for` of its slot size names it. The 64 MiB bound keeps every build
+//! under libFuzzer's malloc limit, by default its 2048 MB RSS limit, which
+//! would report a larger arena as a crash.
+#![no_main]
+
+#[path = "../../tests/support/resolve_model.rs"]
+mod resolve_model;
+
+use libfuzzer_sys::fuzz_target;
+use memslab::{BuildError, ClassFault, ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
+use resolve_model::{Refusal, expect_resolve};
+
+/// The most arena bytes a configuration may total for the target to build it.
+const MAX_ARENA_BYTES: u128 = 64 << 20;
+
+/// A refusal, in the model's terms.
+fn refusal(refused: BuildError) -> Refusal {
+  let fault = |name, fault: ClassFault| {
+    (
+      name,
+      fault.position(),
+      u64::from(fault.slot_size()),
+      u32::from(fault.slots()),
+    )
+  };
+  match refused {
+    BuildError::NoClasses => ("NoClasses", 0, 0, 0),
+    BuildError::TooManyClasses(payload) => ("TooManyClasses", payload.given(), 0, 0),
+    BuildError::SlotAlign(payload) => ("SlotAlign", payload.align(), 0, 0),
+    BuildError::SlotSize(payload) => fault("SlotSize", payload),
+    BuildError::SlotNotAligned(payload) => fault("SlotNotAligned", payload),
+    BuildError::SlotCount(payload) => fault("SlotCount", payload),
+    BuildError::ClassOrder(payload) => fault("ClassOrder", payload),
+    BuildError::ArenaTooLarge(payload) => fault("ArenaTooLarge", payload),
+    other => panic!("a refusal resolve never makes: {other}"),
+  }
+}
+
+fuzz_target!(|bytes: &[u8]| {
+  let [length, align, flags, heap, classes @ ..] = bytes else {
+    return;
+  };
+  let slot_align = if *align < 64 {
+    1_usize.checked_shl(u32::from(*align % 64)).unwrap_or(0)
+  } else {
+    usize::from(*align) * 1000
+  };
+  let fallback = match (flags >> 1) & 3 {
+    0 => HeapFallback::Never,
+    1 => HeapFallback::Oversize,
+    _ => HeapFallback::OversizeAndExhausted,
+  };
+  let list: Option<Vec<(bool, u32, u16)>> = match length % 12 {
+    11 => None,
+    n => Some(
+      classes
+        .chunks_exact(7)
+        .take(usize::from(n))
+        .map(|class| {
+          (
+            class[0] & 1 != 0,
+            u32::from_le_bytes([class[1], class[2], class[3], class[4]]),
+            u16::from_le_bytes([class[5], class[6]]),
+          )
+        })
+        .collect(),
+    ),
+  };
+
+  let mut config = PoolConfig::new()
+    .with_slot_align(slot_align)
+    .with_zeroize_on_return(flags & 1 != 0)
+    .with_heap_fallback(fallback)
+    .with_max_heap_len(u32::from(*heap) << 12);
+  if let Some(list) = &list {
+    let specs: Vec<ClassSpec> = list
+      .iter()
+      .map(|&(at_least, size, slots)| {
+        if at_least {
+          ClassSpec::at_least(size, slots)
+        } else {
+          ClassSpec::new(size, slots)
+        }
+      })
+      .collect();
+    config = config.with_classes(&specs);
+  }
+
+  // `max(host page, 4096)`: the default configuration's arena alignment.
+  let page = PoolConfig::new()
+    .resolve()
+    .expect("the default resolves")
+    .arena_align();
+  let given = list.as_ref().map_or(0, Vec::len);
+  let expected = expect_resolve(list.as_deref(), given, slot_align, page);
+  let resolved = config.resolve();
+  let got = resolved
+    .as_ref()
+    .map(|resolved| {
+      resolved
+        .classes()
+        .iter()
+        .map(|spec| (spec.slot_size(), spec.slots()))
+        .collect::<Vec<_>>()
+    })
+    .map_err(|refused| refusal(*refused));
+  assert_eq!(got, expected);
+
+  let Ok(resolved) = resolved else {
+    return;
+  };
+  let arena_align = resolved.arena_align() as u128;
+  let total: u128 = resolved
+    .classes()
+    .iter()
+    .map(|spec| {
+      (u128::from(spec.slot_size()) * u128::from(spec.slots())).div_ceil(arena_align) * arena_align
+    })
+    .sum();
+  if total > MAX_ARENA_BYTES {
+    return;
+  }
+  let pool =
+    LocalSlabPool::from_resolved(&resolved).expect("a resolved configuration within 64 MiB builds");
+  let mut leases = Vec::new();
+  for (class, spec) in pool.classes() {
+    let lease = pool
+      .checkout_class(class)
+      .expect("a fresh class has a free slot");
+    assert_eq!(lease.capacity(), spec.slot_size() as usize);
+    assert_eq!(pool.class_for(spec.slot_size() as usize), Some(class));
+    leases.push(lease);
+  }
+  drop(leases);
+});
