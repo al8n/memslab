@@ -141,9 +141,9 @@ fn main() {
 
   let ((), vec_counts) = measure(|| {
     for _ in 0..TIMES {
-      let mut v = Vec::with_capacity(16_384);
-      v.extend_from_slice(&[0x5A; 1024]);
-      drop(v);
+      let mut v = Vec::with_capacity(std::hint::black_box(16_384));
+      v.extend_from_slice(std::hint::black_box(&[0x5A; 1024]));
+      drop(std::hint::black_box(v));
     }
   });
   let vec_allocs = vec_counts.allocs as f64 / TIMES as f64;
