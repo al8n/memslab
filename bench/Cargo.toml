@@ -3,7 +3,7 @@ name = "memslab-bench"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "memslab's bench harness: the subject adapters and the B0, B1 and B3 workloads. Never published."
+description = "memslab's bench harness: the subject adapters, the B0 to B3 workloads, the allocation counts and G1's pair. Never published."
 
 # The library holds the adapters and the workloads; every bench is an explicit
 # target below. No libtest bench harness, so `cargo bench` passes criterion's
@@ -28,4 +28,16 @@ harness = false
 
 [[bench]]
 name = "b3_idle_active"
+harness = false
+
+[[bench]]
+name = "b2_snapshots"
+harness = false
+
+[[bench]]
+name = "counts"
+harness = false
+
+[[bench]]
+name = "pair"
 harness = false
