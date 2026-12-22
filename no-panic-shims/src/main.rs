@@ -29,7 +29,8 @@
 //! One edge is not shimmed: the `Rc::new` that `LocalSlabPool::new` and
 //! `from_resolved` end in, whose allocation failure aborts (design §2.3).
 //! `shim_slab_build` covers everything before it: the arenas, their free
-//! stacks, and their drop.
+//! stacks, their lock and their prefault, and their drop. On Linux that is
+//! every system call that maps an arena or gives it back.
 //!
 //! In a debug build the attribute is off, because unoptimized code keeps panic
 //! edges the optimizer removes, and the binary only runs the shims. Run as CI
@@ -324,6 +325,26 @@ shims! {
       Ok(lease) => lease.capacity(),
       Err(_) => 0,
     }
+  }
+
+  /// `checkout_slot`, whose lease drops at once: its capacity, or 0 when the
+  /// class has no slot to give.
+  fn shim_slab_checkout_slot(pool: &LocalSlabPool, class: SizeClass) -> usize {
+    match pool.checkout_slot(class) {
+      Some(lease) => lease.capacity(),
+      None => 0,
+    }
+  }
+
+  /// `trim`: the slots and the bytes that went back.
+  fn shim_slab_trim(pool: &LocalSlabPool, keep: u16) -> (u32, usize) {
+    let trimmed = pool.trim(keep);
+    (trimmed.slots(), trimmed.bytes())
+  }
+
+  /// `footprint`.
+  fn shim_slab_footprint(config: &ResolvedConfig) -> usize {
+    config.footprint()
   }
 
   /// A checkout above every class, which takes the oversize handler: the heap
@@ -1144,6 +1165,10 @@ fn call_every_slab_shim(
     shim_slab_checkout_class(black_box(pool), black_box(class)) == class_size,
   );
   expect(
+    "shim_slab_checkout_slot",
+    shim_slab_checkout_slot(black_box(pool), black_box(class)) == class_size,
+  );
+  expect(
     "shim_slab_class_for",
     shim_slab_class_for(black_box(pool), black_box(n))
       == SLAB_SIZES
@@ -1173,6 +1198,28 @@ fn call_every_slab_shim(
   expect(
     "shim_slab_arena_align",
     arena_align.is_power_of_two() && arena_align >= 4096,
+  );
+
+  // No lease is out yet, so the trim goes through all but `keep` of each class.
+  // On pages of 4 KiB each of those slots is whole pages.
+  let keep = u16::try_from(n % 300).expect("300 fits a u16");
+  let trimmed = shim_slab_trim(black_box(pool), black_box(keep));
+  let cold = SLAB_SLOTS.map(|slots| slots.saturating_sub(keep));
+  let slots: u32 = cold.iter().map(|&slots| u32::from(slots)).sum();
+  let bytes: usize = cold
+    .iter()
+    .zip(SLAB_SIZES)
+    .map(|(&slots, size)| usize::from(slots) * size)
+    .sum();
+  expect(
+    "shim_slab_trim",
+    if !cfg!(target_os = "linux") {
+      trimmed == (0, 0)
+    } else if arena_align == 4096 {
+      trimmed == (slots, bytes)
+    } else {
+      trimmed.0 <= slots && trimmed.1 <= bytes
+    },
   );
 
   let returned = shim_slab_return(black_box(slab_lease_of(pool, len, heap)));
@@ -1356,17 +1403,18 @@ fn call_every_slab_shim(
 }
 
 /// Calls `shim_slab_resolve` on the default configuration, on a valid
-/// explicit list, and on one configuration for each `BuildError` that
-/// `resolve` returns on this target. Returns the number of calls.
+/// explicit list, prefaulted and locked too, and on one configuration for each
+/// `BuildError` that `resolve` returns on this target. What resolves is built,
+/// and its footprint is taken. Returns the number of calls.
 fn call_slab_resolve(wrong: &mut Vec<String>) -> usize {
   let nine = [ClassSpec::new(4096, 1); 9];
+  let two =
+    PoolConfig::new().with_classes(&[ClassSpec::new(4096, 8), ClassSpec::at_least(5000, 4)]);
   let mut cases = vec![
     ("the default classes", PoolConfig::new(), 4),
-    (
-      "a valid explicit list",
-      PoolConfig::new().with_classes(&[ClassSpec::new(4096, 8), ClassSpec::at_least(5000, 4)]),
-      2,
-    ),
+    ("a valid explicit list", two, 2),
+    ("a prefault", two.with_prefault(true), 2),
+    ("a lock", two.with_lock(true), 2),
     ("NoClasses", PoolConfig::new().with_classes(&[]), 0),
     ("TooManyClasses", PoolConfig::new().with_classes(&nine), 0),
     ("SlotAlign", PoolConfig::new().with_slot_align(3000), 0),
@@ -1401,12 +1449,33 @@ fn call_slab_resolve(wrong: &mut Vec<String>) -> usize {
     )
   }));
   for (name, config, classes) in &cases {
-    // Each configuration that resolves is also built and dropped.
+    // Each configuration that resolves is also built and dropped. A lock can
+    // be refused, by the target or by the process's limit.
     if let Ok(resolved) = config.resolve() {
       let built = shim_slab_build(black_box(&resolved));
-      if built != *classes {
+      let expected = match LocalSlabPool::from_resolved(&resolved) {
+        Ok(_) => *classes,
+        Err(_) => 0,
+      };
+      if built != expected {
         wrong.push(format!(
-          "shim_slab_build: {name}: {built} classes, expected {classes}"
+          "shim_slab_build: {name}: {built} classes, expected {expected}"
+        ));
+      }
+      // The arenas, two bytes for each slot, and one small block besides.
+      let known: usize = resolved
+        .classes()
+        .iter()
+        .map(|spec| {
+          let slots = usize::from(spec.slots());
+          let size = usize::try_from(spec.slot_size()).expect("a slot size fits a usize here");
+          (size * slots).next_multiple_of(resolved.arena_align()) + 2 * slots
+        })
+        .sum();
+      let footprint = shim_slab_footprint(black_box(&resolved));
+      if !(known..known + 4096).contains(&footprint) {
+        wrong.push(format!(
+          "shim_slab_footprint: {name}: {footprint} bytes, of which {known} are known"
         ));
       }
     }
