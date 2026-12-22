@@ -21,12 +21,16 @@
 //! |---|---|---|
 //! | `ScratchSlab::scope` | the slab's `[0, mark)` | `0`, then raised by its takes |
 //! | `ScratchSlab::get_mut` | the slab's `[0, mark)` | `len()` |
-//! | `ScratchSlab::try_borrow`, on success | the slab's `[0, mark)` | `len()` while the guard is out, reset to `0` on guard drop; guard's is `0`, `dirty` is `false` |
+//! | `ScratchSlab::try_borrow`, on success | the slab's `[0, mark)` | the slab's is `len()` while the guard is out; the guard's is `0`, and `dirty` is `false` |
 //! | dropping a `ScratchSlab` | the slab's `[0, mark)` | — |
-//! | `ScratchGuard::scope`, `Deref` | nothing | the guard's, raised by its takes |
+//! | `ScratchGuard::scope` | the guard's extent | the guard's: `0` and not `dirty` when the wipe is on, else unchanged; then raised by its takes |
+//! | `ScratchGuard` `Deref` | nothing | unchanged |
 //! | `ScratchGuard` `DerefMut` | nothing | `dirty = true` |
-//! | dropping a `ScratchGuard` | the whole buffer if `dirty`, else the guard's `[0, mark)` | slab's mark reset to `0` |
+//! | dropping a `ScratchGuard` | the guard's extent | the slab's: `0` when the wipe is on, else the guard's extent |
 //! | a refused `take`; a busy `try_borrow` | nothing | unchanged |
+//!
+//! A guard's extent is how far its writes may reach: the whole buffer once it is
+//! `dirty`, else its `[0, mark)`.
 
 use core::{
   cell::{Cell, RefCell, RefMut},
@@ -91,6 +95,10 @@ impl ScratchSlab {
   }
 
   /// Whether subsequent exclusive accesses and drops zeroize what was used.
+  ///
+  /// Set it once, at construction. Turned on later, it covers what was written
+  /// since the last exclusive access, and not older bytes. Turned off, it
+  /// cancels a wipe that is still due.
   #[inline]
   #[must_use]
   pub fn with_wipe(mut self, on: bool) -> Self {
@@ -149,6 +157,10 @@ impl ScratchSlab {
   /// slab's mark is raised to `len()` until the returned [`ScratchGuard`]
   /// drops. A busy call returns [`ScratchBusy`] and touches nothing.
   ///
+  /// After `mem::forget` on a guard, every later call is busy for good.
+  /// [`scope`](Self::scope), [`get_mut`](Self::get_mut) and the drop still
+  /// work, and wipe the whole buffer when the wipe is on.
+  ///
   /// # Errors
   ///
   /// [`ScratchBusy`] when another [`ScratchGuard`] is already alive.
@@ -191,9 +203,11 @@ impl fmt::Debug for ScratchSlab {
 /// An active dynamic borrow of a [`ScratchSlab`].
 ///
 /// Implements [`Deref`] and [`DerefMut`] to `[u8]` (never `Vec<u8>`), and
-/// [`ScratchGuard::scope`] for disjoint sub-slices. Its `Drop` wipes the
-/// whole buffer if `DerefMut` was used, or `[0, mark)` otherwise (when the
-/// slab's wipe was on when borrowed), and resets the slab's mark to `0`.
+/// [`ScratchGuard::scope`] for disjoint sub-slices. When the slab's wipe was on
+/// at the borrow, its `scope` and its `Drop` first wipe what the guard wrote:
+/// the whole buffer if `DerefMut` was used, or `[0, mark)` otherwise. When it
+/// was off, its `Drop` hands that extent to the slab, so a wipe turned on later
+/// still covers it.
 pub struct ScratchGuard<'a> {
   buf: RefMut<'a, Vec<u8>>,
   slab_mark: &'a Cell<usize>,
@@ -203,12 +217,31 @@ pub struct ScratchGuard<'a> {
 }
 
 impl ScratchGuard<'_> {
+  /// How far this guard's writes may reach: the whole buffer once `DerefMut`
+  /// handed it out, else the highest mark of its scopes.
+  #[inline]
+  fn extent(&self) -> usize {
+    if self.dirty {
+      self.buf.len()
+    } else {
+      self.mark.get()
+    }
+  }
+
   /// Opens a bump scope over the borrowed buffer.
   ///
-  /// This does not wipe or reset the guard's mark; multiple scopes on one
-  /// guard keep the highest mark reached across all of them.
+  /// When the wipe is on, this first zeroizes everything this guard wrote, so
+  /// nothing from an earlier scope or from `DerefMut` can be read through the
+  /// new one. When it is off, the bytes stay, and the guard keeps the highest
+  /// mark its scopes reached.
   #[inline]
   pub fn scope(&mut self) -> ScratchScope<'_> {
+    if self.wipe {
+      let extent = self.extent();
+      wipe_prefix(&mut self.buf, extent);
+      self.mark.set(0);
+      self.dirty = false;
+    }
     ScratchScope {
       rest: self.buf.as_mut_slice(),
       taken: 0,
@@ -237,14 +270,13 @@ impl DerefMut for ScratchGuard<'_> {
 impl Drop for ScratchGuard<'_> {
   #[inline]
   fn drop(&mut self) {
+    let extent = self.extent();
     if self.wipe {
-      if self.dirty {
-        self.buf.as_mut_slice().zeroize();
-      } else {
-        wipe_prefix(&mut self.buf, self.mark.get());
-      }
+      wipe_prefix(&mut self.buf, extent);
+      self.slab_mark.set(0);
+    } else {
+      self.slab_mark.set(extent);
     }
-    self.slab_mark.set(0);
   }
 }
 

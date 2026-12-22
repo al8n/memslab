@@ -56,11 +56,10 @@ fn try_borrow_wipes_the_slab_mark() {
 
 #[test]
 fn guard_without_deref_mut_wipes_only_its_mark() {
-  let slab = ScratchSlab::new(64).unwrap();
-  {
-    let mut guard = slab.try_borrow().unwrap();
-    guard.fill(0xAA);
-  }
+  let mut slab = ScratchSlab::new(64).unwrap();
+  slab.get_mut().fill(0xAA);
+  // With the wipe off, an empty scope lowers the mark and leaves the bytes.
+  let _ = slab.scope();
   let mut slab = slab.with_wipe(true);
   {
     let mut guard = slab.try_borrow().unwrap();
@@ -73,17 +72,65 @@ fn guard_without_deref_mut_wipes_only_its_mark() {
 
 #[test]
 fn guard_with_deref_mut_wipes_the_whole_buffer() {
-  let slab = ScratchSlab::new(64).unwrap();
+  let mut slab = ScratchSlab::new(64).unwrap();
+  slab.get_mut().fill(0xAA);
+  // With the wipe off, an empty scope lowers the mark and leaves the bytes.
+  let _ = slab.scope();
+  let slab = slab.with_wipe(true);
   {
     let mut guard = slab.try_borrow().unwrap();
-    guard.fill(0xAA);
-  }
-  let mut slab = slab.with_wipe(true);
-  {
-    let mut guard = slab.try_borrow().unwrap();
+    assert!(guard.iter().all(|&b| b == 0xAA));
     guard[63] = 0x11;
   }
-  assert!(slab.get_mut().iter().all(|&b| b == 0));
+  // The guard's drop left the mark at `0`, so this borrow wipes nothing: the
+  // zeros are the drop's own.
+  assert!(slab.try_borrow().unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn guard_writes_are_wiped_by_a_later_with_wipe() {
+  // Through a scope: the guard hands its mark to the slab.
+  let slab = ScratchSlab::new(64).unwrap();
+  slab
+    .try_borrow()
+    .unwrap()
+    .scope()
+    .take(12)
+    .unwrap()
+    .copy_from_slice(SECRET);
+  let mut slab = slab.with_wipe(true);
+  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+
+  // Through `DerefMut`: the whole buffer counts as written.
+  let slab = ScratchSlab::new(64).unwrap();
+  slab.try_borrow().unwrap()[52..].copy_from_slice(SECRET);
+  let mut slab = slab.with_wipe(true);
+  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn each_scope_of_one_guard_opens_on_zeros_when_the_wipe_is_on() {
+  let slab = ScratchSlab::new(64).unwrap().with_wipe(true);
+  let mut guard = slab.try_borrow().unwrap();
+  guard.scope().take(12).unwrap().copy_from_slice(SECRET);
+  assert!(guard.scope().take(64).unwrap().iter().all(|&b| b == 0));
+
+  guard[40..52].copy_from_slice(SECRET);
+  assert!(guard.scope().take(64).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn scopes_of_one_guard_keep_the_bytes_when_the_wipe_is_off() {
+  let slab = ScratchSlab::new(64).unwrap();
+  let mut guard = slab.try_borrow().unwrap();
+  guard.scope().take(12).unwrap().copy_from_slice(SECRET);
+  guard.scope().take(4).unwrap().fill(0x11);
+  assert_eq!(&guard[..4], &[0x11; 4]);
+  assert_eq!(&guard[4..12], &SECRET[4..]);
+  drop(guard);
+  // The highest mark of the two scopes is what a later wipe covers.
+  let mut slab = slab.with_wipe(true);
+  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
 }
 
 #[test]

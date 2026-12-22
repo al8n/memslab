@@ -23,16 +23,20 @@ fn op_strategy(max_len: usize) -> impl Strategy<Value = ScratchOp> {
       prop::collection::vec(take_list(max_len), 0..=3),
       any::<bool>(),
       write_list(max_len),
+      take_list(max_len),
       any::<bool>(),
       prop::bool::weighted(0.05),
     )
-      .prop_map(|(scopes, read_deref, writes, try_busy, forget)| ScratchOp::Guard {
-        scopes,
-        read_deref,
-        writes,
-        try_busy,
-        forget,
-      }),
+      .prop_map(
+        |(scopes, read_deref, writes, scope_after, try_busy, forget)| ScratchOp::Guard {
+          scopes,
+          read_deref,
+          writes,
+          scope_after,
+          try_busy,
+          forget,
+        }
+      ),
     1 => any::<bool>().prop_map(ScratchOp::WithWipe),
   ]
 }
@@ -68,16 +72,20 @@ proptest! {
           prop::collection::vec(take_list(256), 0..=3),
           any::<bool>(),
           write_list(256),
+          take_list(256),
           any::<bool>(),
           prop::bool::weighted(0.1),
         )
-          .prop_map(|(scopes, read_deref, writes, try_busy, forget)| ScratchOp::Guard {
-            scopes,
-            read_deref,
-            writes,
-            try_busy,
-            forget,
-          }),
+          .prop_map(
+            |(scopes, read_deref, writes, scope_after, try_busy, forget)| ScratchOp::Guard {
+              scopes,
+              read_deref,
+              writes,
+              scope_after,
+              try_busy,
+              forget,
+            }
+          ),
       ],
       1..=30,
     ),

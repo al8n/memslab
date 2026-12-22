@@ -3,7 +3,7 @@
 
 use std::mem;
 
-use memslab::{ScratchBusy, ScratchSlab};
+use memslab::{ScratchBusy, ScratchGuard, ScratchSlab};
 
 /// One operation against a [`ScratchSlab`] and its model.
 #[derive(Clone, Debug)]
@@ -14,11 +14,13 @@ pub enum ScratchOp {
   GetMut(Vec<(usize, u8)>),
   /// Borrow through `slab.try_borrow()`, optionally check busy borrow, run
   /// inner scopes, optionally read via `Deref`, optionally write via
-  /// `DerefMut`, and either drop or forget the guard.
+  /// `DerefMut`, run one more scope unless it is empty, and either drop or
+  /// forget the guard.
   Guard {
     scopes: Vec<Vec<(usize, u8)>>,
     read_deref: bool,
     writes: Vec<(usize, u8)>,
+    scope_after: Vec<(usize, u8)>,
     try_busy: bool,
     forget: bool,
   },
@@ -67,9 +69,10 @@ impl ScratchModel {
         scopes,
         read_deref,
         writes,
+        scope_after,
         try_busy,
         forget,
-      } => self.run_guard(scopes, *read_deref, writes, *try_busy, *forget),
+      } => self.run_guard(scopes, *read_deref, writes, scope_after, *try_busy, *forget),
       ScratchOp::WithWipe(on) => {
         let slab = self.slab.take().expect("slab is present");
         self.slab = Some(slab.with_wipe(*on));
@@ -176,6 +179,7 @@ impl ScratchModel {
     scopes: &[Vec<(usize, u8)>],
     read_deref: bool,
     writes: &[(usize, u8)],
+    scope_after: &[(usize, u8)],
     try_busy: bool,
     forget: bool,
   ) -> Result<(), String> {
@@ -212,38 +216,17 @@ impl ScratchModel {
       return Err("second try_borrow did not return ScratchBusy".into());
     }
 
-    let guard_wipe = self.wipe;
-    let mut guard_mark = 0_usize;
-    let mut dirty = false;
-
+    // How far the guard's writes reach since they were last wiped.
+    let mut extent = 0_usize;
     for takes in scopes {
-      let mut scope = guard.scope();
-      let mut taken = 0_usize;
-      for &(n, fill) in takes {
-        let remaining = self.len - taken;
-        if scope.remaining() != remaining {
-          return Err("guard scope remaining mismatch".into());
-        }
-        match scope.take(n) {
-          Some(slice) => {
-            if n > remaining {
-              return Err("guard scope take succeeded past remaining".into());
-            }
-            if slice != &self.buf[taken..taken + n] {
-              return Err("guard scope slice mismatch".into());
-            }
-            slice.fill(fill);
-            self.buf[taken..taken + n].fill(fill);
-            taken += n;
-            guard_mark = guard_mark.max(taken);
-          }
-          None => {
-            if n <= remaining {
-              return Err("guard scope take refused within remaining".into());
-            }
-          }
-        }
-      }
+      run_guard_scope(
+        &mut guard,
+        &mut self.buf,
+        &mut extent,
+        self.wipe,
+        self.s0_clean,
+        takes,
+      )?;
     }
 
     if read_deref && *guard != self.buf[..] {
@@ -251,7 +234,7 @@ impl ScratchModel {
     }
 
     if !writes.is_empty() {
-      dirty = true;
+      extent = self.len;
       let slice = &mut *guard;
       if self.len > 0 {
         for &(pos, byte) in writes {
@@ -262,21 +245,78 @@ impl ScratchModel {
       }
     }
 
+    if !scope_after.is_empty() {
+      run_guard_scope(
+        &mut guard,
+        &mut self.buf,
+        &mut extent,
+        self.wipe,
+        self.s0_clean,
+        scope_after,
+      )?;
+    }
+
     if forget {
       mem::forget(guard);
       self.mark = self.len;
       self.borrowed_forever = true;
     } else {
       drop(guard);
-      if guard_wipe {
-        if dirty {
-          self.buf.fill(0);
-        } else {
-          self.buf[..guard_mark].fill(0);
-        }
+      if self.wipe {
+        self.buf[..extent].fill(0);
+        self.mark = 0;
+      } else {
+        self.mark = extent;
       }
-      self.mark = 0;
     }
     Ok(())
   }
+}
+
+/// Opens one scope on `guard` and runs `takes` in it, with `buf` in lockstep.
+/// `extent` is how far the guard's writes reach since they were last wiped.
+fn run_guard_scope(
+  guard: &mut ScratchGuard<'_>,
+  buf: &mut [u8],
+  extent: &mut usize,
+  wipe: bool,
+  s0_clean: bool,
+  takes: &[(usize, u8)],
+) -> Result<(), String> {
+  if wipe {
+    buf[..*extent].fill(0);
+    *extent = 0;
+  }
+  let mut scope = guard.scope();
+  let mut taken = 0_usize;
+  for &(n, fill) in takes {
+    let remaining = buf.len() - taken;
+    if scope.remaining() != remaining {
+      return Err("guard scope remaining mismatch".into());
+    }
+    match scope.take(n) {
+      Some(slice) => {
+        if n > remaining {
+          return Err("guard scope take succeeded past remaining".into());
+        }
+        if s0_clean && slice.iter().any(|&b| b != 0) {
+          return Err("S0 violated in a guard's scope::take".into());
+        }
+        let expected = &mut buf[taken..taken + n];
+        if slice != expected {
+          return Err("guard scope slice mismatch".into());
+        }
+        slice.fill(fill);
+        expected.fill(fill);
+        taken += n;
+        *extent = (*extent).max(taken);
+      }
+      None => {
+        if n <= remaining {
+          return Err("guard scope take refused within remaining".into());
+        }
+      }
+    }
+  }
+  Ok(())
 }

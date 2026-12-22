@@ -10,7 +10,7 @@
 //! | 0 | `scope()` with 1..=4 takes |
 //! | 1 | `get_mut()` with writes |
 //! | 2 | `try_borrow()`, 1..=2 inner scopes, optional `Deref` read and busy check |
-//! | 3 | `try_borrow()` with inner scopes and `DerefMut` writes |
+//! | 3 | `try_borrow()` with inner scopes, `DerefMut` writes and a scope after them |
 //! | 4 | `with_wipe(arg & 1 == 1)` |
 //! | 5 | `try_borrow()` with `DerefMut` write and `mem::forget(guard)` |
 #![no_main]
@@ -52,6 +52,7 @@ fuzz_target!(|input: &[u8]| {
         ],
         read_deref: (op[0] & 8) != 0,
         writes: Vec::new(),
+        scope_after: Vec::new(),
         try_busy: (op[1] & 1) == 1,
         forget: false,
       },
@@ -59,6 +60,7 @@ fuzz_target!(|input: &[u8]| {
         scopes: vec![takes_from(op[0], op[1], op[2], arg, len)],
         read_deref: true,
         writes: vec![(arg, op[2])],
+        scope_after: takes_from(op[0].rotate_right(2), op[2], op[1], arg, len),
         try_busy: false,
         forget: false,
       },
@@ -67,6 +69,7 @@ fuzz_target!(|input: &[u8]| {
         scopes: Vec::new(),
         read_deref: false,
         writes: vec![(arg, op[1])],
+        scope_after: Vec::new(),
         try_busy: true,
         forget: true,
       },
