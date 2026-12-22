@@ -1,8 +1,8 @@
 //! The slab pool's reference model (design §2.5): one LIFO free stack per
 //! class, which starts `[slots - 1, ..., 1, 0]`; the fallback table, with
-//! `Oversize`'s limit as the pool's ceiling; the fallback counters; and §6.1's P11 peak,
-//! checked at each pop. Plain Rust, with no proptest, so `fuzz/` includes it
-//! too.
+//! `Oversize`'s limit as the pool's ceiling; the fallback counters; the trim,
+//! page by page; and §6.1's P11 peak, checked at each pop. Plain Rust, with no
+//! proptest, so `fuzz/` includes it too.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -118,6 +118,45 @@ impl PoolModel {
       return Expect::Heap { cap: size };
     }
     Expect::Exhausted { class }
+  }
+
+  /// `checkout_slot(class)`: a pop, or nothing, which is not counted.
+  pub fn checkout_slot(&mut self, class: usize) -> Option<Expect> {
+    let has_slot = self.free(class) > 0;
+    has_slot.then(|| self.checkout_class(class))
+  }
+
+  /// `trim(keep)` where the arenas are mapped, in pages of `page` bytes: the
+  /// slots and the bytes that go back. In each class it goes through all free
+  /// ids but the `keep` on top, and leaves them sorted, largest at the bottom.
+  ///
+  /// The pages come from the definition, one by one: a page goes back when
+  /// every byte of it belongs to a slot that was gone through. A slot counts
+  /// when all of its pages go.
+  pub fn trim(&mut self, keep: u16, page: usize) -> (u32, usize) {
+    let mut trimmed = (0, 0);
+    for class in &mut self.classes {
+      let cold = class.free.len().saturating_sub(usize::from(keep));
+      let chosen = &mut class.free[..cold];
+      chosen.sort_unstable();
+      chosen.reverse();
+      let size = class.size;
+      let goes = |byte: usize| {
+        let start = byte / page * page;
+        (start..start + page)
+          .step_by(4096)
+          .all(|byte| chosen.iter().any(|&id| usize::from(id) == byte / size))
+      };
+      for slot in chosen.iter().map(|&id| usize::from(id) * size) {
+        let gone = (slot..slot + size)
+          .step_by(4096)
+          .filter(|&byte| goes(byte))
+          .count();
+        trimmed.0 += u32::from(gone * 4096 == size);
+        trimmed.1 += gone * 4096;
+      }
+    }
+    trimmed
   }
 
   /// A dropped or moved slab lease's id returns to its class, on top.

@@ -1,7 +1,8 @@
 //! The slab pool against its models (design §6.1): the pool model of
-//! `support/pool_model.rs` over scripts of pool and window operations (§6.1's P1 to
-//! P4, P6, P7 and P11), the window model of `support/window_model.rs`, shared
-//! with the heap lease (§6.1's P10), and the checkout capacity (§6.1's P5).
+//! `support/pool_model.rs` over scripts of pool and window operations, trims
+//! among them (§6.1's P1 to P4, P6, P7 and P11), the window model of
+//! `support/window_model.rs`, shared with the heap lease (§6.1's P10), and the
+//! checkout capacity (§6.1's P5).
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 #[path = "support/pool_model.rs"]
@@ -33,11 +34,25 @@ const FOUR_CLASSES: [ClassSpec; 4] = [
 /// The most leases a script holds at once.
 const MAX_LIVE: usize = 8;
 
+/// Whether a trim gives memory back in this build: the arenas are mapped, or
+/// miri runs what stands in for the system call.
+const TRIMS: bool = cfg!(any(
+  miri,
+  all(
+    feature = "std",
+    target_os = "linux",
+    not(memslab_heap_arenas)
+  )
+));
+
 /// One step of a pool script. A lease index is taken modulo the live count.
 #[derive(Clone, Debug)]
 enum Op {
   Checkout(usize),
   CheckoutClass(usize),
+  CheckoutSlot(usize),
+  /// A trim that keeps this many free slots of each class.
+  Trim(u16),
   /// A window operation of the shared window harness; its `Relocate` goes through the
   /// pool model, since it may check out and return slots.
   Window(usize, WindowOp),
@@ -52,6 +67,8 @@ fn op() -> impl Strategy<Value = Op> {
   prop_oneof![
     3 => (0_usize..=70_000).prop_map(Op::Checkout),
     2 => (0_usize..4).prop_map(Op::CheckoutClass),
+    1 => (0_usize..4).prop_map(Op::CheckoutSlot),
+    2 => (0_u16..3).prop_map(Op::Trim),
     8 => (any::<usize>(), window_model::op()).prop_map(|(k, op)| Op::Window(k, op)),
     1 => any::<usize>().prop_map(Op::IntoVec),
     1 => any::<usize>().prop_map(Op::ToVec),
@@ -297,6 +314,27 @@ fn pool_case(
         {
           let expected = model.checkout_class(*index);
           take(&mut leases, pool.checkout_class(classes[*index]), expected)?;
+        }
+      }
+      Op::CheckoutSlot(index) => {
+        if let Some(pool) = handles.first()
+          && leases.len() < MAX_LIVE
+        {
+          let expected = model.checkout_slot(*index);
+          let got = pool.checkout_slot(classes[*index]);
+          prop_assert_eq!(got.as_ref().map(observed), expected);
+          leases.extend(got.map(live));
+        }
+      }
+      Op::Trim(keep) => {
+        if let Some(pool) = handles.first() {
+          let expected = if TRIMS {
+            model.trim(*keep, pool.arena_align())
+          } else {
+            (0, 0)
+          };
+          let trimmed = pool.trim(*keep);
+          prop_assert_eq!((trimmed.slots(), trimmed.bytes()), expected);
         }
       }
       Op::Window(k, window_op) => {
