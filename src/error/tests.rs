@@ -20,6 +20,10 @@ fn oversize_display_and_accessors() {
 fn alloc_failed_display_and_accessor() {
   assert_eq!(AllocFailed::new(4096).bytes(), 4096);
   assert_eq!(
+    AllocFailed::new(4096).to_string(),
+    "the allocator refused 4096 bytes"
+  );
+  assert_eq!(
     CheckoutError::Alloc(AllocFailed::new(4096)).to_string(),
     "the allocator refused 4096 bytes"
   );

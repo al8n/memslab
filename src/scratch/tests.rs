@@ -6,6 +6,12 @@ use crate::ScratchBusy;
 
 const SECRET: &[u8; 12] = b"SECRETSECRET";
 
+/// Turns the wipe on without the wipe of the whole buffer that `with_wipe`
+/// makes. Bytes past the mark then stay, and show how far a later wipe reaches.
+fn wipe_from_here(slab: &mut ScratchSlab) {
+  slab.wipe = true;
+}
+
 /// Panics, as the user of a scope or a guard may.
 fn unwind() {
   panic!("the caller unwinds")
@@ -19,7 +25,7 @@ fn scope_wipes_the_previous_scope_mark() {
     let mut scope = slab.scope();
     scope.take(SECRET.len()).unwrap().copy_from_slice(SECRET);
   }
-  let mut slab = slab.with_wipe(true);
+  wipe_from_here(&mut slab);
   let mut scope = slab.scope();
   let all = scope.take(64).unwrap();
   assert_eq!(&all[..SECRET.len()], &[0; 12]);
@@ -34,7 +40,7 @@ fn get_mut_wipes_the_mark_then_marks_the_whole_buffer() {
     let mut scope = slab.scope();
     scope.take(SECRET.len()).unwrap().copy_from_slice(SECRET);
   }
-  let mut slab = slab.with_wipe(true);
+  wipe_from_here(&mut slab);
   let buf = slab.get_mut();
   assert_eq!(&buf[..SECRET.len()], &[0; 12]);
   assert!(buf[SECRET.len()..].iter().all(|&b| b == 0xCC));
@@ -53,7 +59,7 @@ fn try_borrow_wipes_the_slab_mark() {
     let mut scope = slab.scope();
     scope.take(SECRET.len()).unwrap().copy_from_slice(SECRET);
   }
-  let slab = slab.with_wipe(true);
+  wipe_from_here(&mut slab);
   let guard = slab.try_borrow().unwrap();
   assert_eq!(&guard[..SECRET.len()], &[0; 12]);
   assert!(guard[SECRET.len()..].iter().all(|&b| b == 0xDD));
@@ -65,7 +71,7 @@ fn guard_without_deref_mut_wipes_only_its_mark() {
   slab.get_mut().fill(0xAA);
   // With the wipe off, an empty scope lowers the mark and leaves the bytes.
   let _ = slab.scope();
-  let mut slab = slab.with_wipe(true);
+  wipe_from_here(&mut slab);
   {
     let mut guard = slab.try_borrow().unwrap();
     guard.scope().take(16).unwrap().copy_from_slice(&[0x55; 16]);
@@ -81,7 +87,7 @@ fn guard_with_deref_mut_wipes_the_whole_buffer() {
   slab.get_mut().fill(0xAA);
   // With the wipe off, an empty scope lowers the mark and leaves the bytes.
   let _ = slab.scope();
-  let slab = slab.with_wipe(true);
+  wipe_from_here(&mut slab);
   {
     let mut guard = slab.try_borrow().unwrap();
     assert!(guard.iter().all(|&b| b == 0xAA));
@@ -93,9 +99,9 @@ fn guard_with_deref_mut_wipes_the_whole_buffer() {
 }
 
 #[test]
-fn guard_writes_are_wiped_by_a_later_with_wipe() {
-  // Through a scope: the guard hands its mark to the slab.
-  let slab = ScratchSlab::new(64).unwrap();
+fn turning_the_wipe_on_wipes_the_whole_buffer() {
+  let mut slab = ScratchSlab::new(64).unwrap();
+  slab.get_mut()[52..].copy_from_slice(SECRET);
   slab
     .try_borrow()
     .unwrap()
@@ -103,14 +109,23 @@ fn guard_writes_are_wiped_by_a_later_with_wipe() {
     .take(12)
     .unwrap()
     .copy_from_slice(SECRET);
+  // The mark is down at 4 here, below everything that was written before.
+  slab.scope().take(4).unwrap().fill(0x11);
   let mut slab = slab.with_wipe(true);
   assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+}
 
-  // Through `DerefMut`: the whole buffer counts as written.
-  let slab = ScratchSlab::new(64).unwrap();
-  slab.try_borrow().unwrap()[52..].copy_from_slice(SECRET);
-  let mut slab = slab.with_wipe(true);
-  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+#[test]
+fn turning_the_wipe_off_runs_the_wipe_that_is_due() {
+  let mut slab = ScratchSlab::new(64).unwrap().with_wipe(true);
+  slab.scope().take(12).unwrap().copy_from_slice(SECRET);
+  let mut slab = slab.with_wipe(false);
+  assert!(slab.get_mut().iter().all(|&b| b == 0));
+
+  // Setting it to what it is already changes nothing.
+  slab.get_mut()[..12].copy_from_slice(SECRET);
+  let mut slab = slab.with_wipe(false);
+  assert_eq!(&slab.get_mut()[..12], SECRET);
 }
 
 #[test]
@@ -153,10 +168,6 @@ fn scopes_of_one_guard_keep_the_bytes_when_the_wipe_is_off() {
   guard.scope().take(4).unwrap().fill(0x11);
   assert_eq!(&guard[..4], &[0x11; 4]);
   assert_eq!(&guard[4..12], &SECRET[4..]);
-  drop(guard);
-  // The highest mark of the two scopes is what a later wipe covers.
-  let mut slab = slab.with_wipe(true);
-  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
 }
 
 #[test]

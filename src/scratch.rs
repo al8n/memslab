@@ -10,27 +10,34 @@
 //! [`ScratchScope::take`], [`ScratchBusy`] from [`ScratchSlab::try_borrow`]),
 //! and every view is `&mut [u8]`, so no caller can resize the buffer.
 //!
-//! # The wipe points
+//! # The wipe
 //!
-//! The high-water mark moves whatever [`ScratchSlab::with_wipe`] is set to;
-//! the wipe runs only when it is on. While a [`ScratchGuard`] is live, the
-//! slab's mark stands at `len()`, so even a forgotten guard wipes the whole
-//! buffer on the slab's next exclusive access or drop.
+//! With [`ScratchSlab::with_wipe`] on, every access opens on zeros, whatever
+//! the buffer was used for before, and the slab's drop leaves zeros. So one
+//! worker can serve one connection after another from the same buffer.
 //!
-//! | Access | Wipes, when on | The mark afterwards |
+//! It costs what was used, not the whole buffer. A mark follows how far writes
+//! may have reached, and nothing past it is ever nonzero:
+//!
+//! | Access | Wipes first | The mark afterwards |
 //! |---|---|---|
 //! | `ScratchSlab::scope` | the slab's `[0, mark)` | `0`, then raised by its takes |
 //! | `ScratchSlab::get_mut` | the slab's `[0, mark)` | `len()` |
-//! | `ScratchSlab::try_borrow`, on success | the slab's `[0, mark)` | the slab's is `len()` while the guard is out; the guard's is `0`, and `dirty` is `false` |
+//! | `ScratchSlab::try_borrow`, on success | the slab's `[0, mark)` | the slab's is `len()` while the guard is out, so a forgotten guard costs a wipe of the whole buffer |
 //! | dropping a `ScratchSlab` | the slab's `[0, mark)` | — |
-//! | `ScratchGuard::scope` | the guard's extent | the guard's: `0` and not `dirty` when the wipe is on, else unchanged; then raised by its takes |
+//! | `ScratchSlab::with_wipe`, turned on | the whole buffer | `0` |
+//! | `ScratchSlab::with_wipe`, turned off | the slab's `[0, mark)` | `0` |
+//! | `ScratchGuard::scope` | the guard's extent | the guard's is `0`, then raised by its takes |
 //! | `ScratchGuard` `Deref` | nothing | unchanged |
-//! | `ScratchGuard` `DerefMut` | nothing | `dirty = true` |
-//! | dropping a `ScratchGuard` | the guard's extent | the slab's: `0` when the wipe is on, else the guard's extent |
+//! | `ScratchGuard` `DerefMut` | nothing | the guard's extent becomes the whole buffer |
+//! | dropping a `ScratchGuard` | the guard's extent | the slab's is `0` |
 //! | a refused `take`; a busy `try_borrow` | nothing | unchanged |
 //!
-//! A guard's extent is how far its writes may reach: the whole buffer once it is
-//! `dirty`, else its `[0, mark)`.
+//! A guard's extent is the whole buffer once `DerefMut` handed it out, else
+//! `[0, mark)` of its own mark, which starts at `0`.
+//!
+//! With the wipe off, nothing is wiped, every access opens on the bytes that
+//! were left there, and the marks mean nothing.
 
 use core::{
   cell::{Cell, RefCell, RefMut},
@@ -41,7 +48,7 @@ use std::vec::Vec;
 
 use zeroize::Zeroize;
 
-use crate::{AllocFailed, CheckoutError, ScratchBusy};
+use crate::{AllocFailed, ScratchBusy};
 
 /// Wipes `[0, mark)` of `buf`.
 #[inline]
@@ -72,18 +79,18 @@ impl ScratchSlab {
   ///
   /// # Errors
   ///
-  /// [`CheckoutError::Alloc`] when the allocator refuses `len` bytes.
+  /// [`AllocFailed`] when the allocator refuses `len` bytes.
   #[inline]
-  pub fn new(len: usize) -> Result<Self, CheckoutError> {
+  pub fn new(len: usize) -> Result<Self, AllocFailed> {
     let mut buf = Vec::new();
     if buf.try_reserve_exact(len).is_err() {
-      return Err(CheckoutError::Alloc(AllocFailed::new(len)));
+      return Err(AllocFailed::new(len));
     }
     // The capacity is reserved, so `resize` cannot allocate. The guard states
     // the condition in `resize`'s own growth terms so the optimizer drops the
     // growth path.
     if buf.capacity() < len {
-      return Err(CheckoutError::Alloc(AllocFailed::new(len)));
+      return Err(AllocFailed::new(len));
     }
     buf.resize(len, 0);
     Ok(Self {
@@ -94,15 +101,25 @@ impl ScratchSlab {
     })
   }
 
-  /// Whether subsequent exclusive accesses and drops zeroize what was used.
+  /// Whether the buffer is zeroized between uses.
   ///
-  /// Set it once, at construction. Turned on later, it covers what was written
-  /// since the last exclusive access, and not older bytes. Turned off, it
-  /// cancels a wipe that is still due.
+  /// With it on, [`scope`](Self::scope), [`get_mut`](Self::get_mut),
+  /// [`try_borrow`](Self::try_borrow) and [`ScratchGuard::scope`] each open on
+  /// zeros, and the slab's drop leaves zeros.
+  ///
+  /// It may be called at any time. Turning the wipe on zeroizes the whole
+  /// buffer, and turning it off first runs the wipe that is due.
   #[inline]
   #[must_use]
   pub fn with_wipe(mut self, on: bool) -> Self {
-    self.wipe = on;
+    if on != self.wipe {
+      // Off, the marks were not kept, so any byte may be in use. On, nothing
+      // past the mark is nonzero.
+      let used = if on { self.len } else { self.mark.get() };
+      wipe_prefix(self.buf.get_mut(), used);
+      self.mark.set(0);
+      self.wipe = on;
+    }
     self
   }
 
@@ -203,15 +220,13 @@ impl fmt::Debug for ScratchSlab {
 /// An active dynamic borrow of a [`ScratchSlab`].
 ///
 /// Implements [`Deref`] and [`DerefMut`] to `[u8]` (never `Vec<u8>`), and
-/// [`ScratchGuard::scope`] for disjoint sub-slices. When the slab's wipe was on
-/// at the borrow, its `scope` and its `Drop` first wipe what the guard wrote:
-/// the whole buffer if `DerefMut` was used, or `[0, mark)` otherwise. When it
-/// was off, its `Drop` hands that extent to the slab, so a wipe turned on later
-/// still covers it.
+/// [`ScratchGuard::scope`] for disjoint sub-slices. When the slab's wipe is on,
+/// its `scope` and its `Drop` first wipe what the guard wrote: the whole buffer
+/// if `DerefMut` was used, or what its scopes took otherwise.
 ///
 /// `Deref` and `DerefMut` wipe nothing: they show what this guard's own scopes
 /// wrote. A worker that keeps one guard for several connections opens a new
-/// scope for each, and does not reach the buffer through them in between.
+/// scope for each connection before anything else.
 pub struct ScratchGuard<'a> {
   buf: RefMut<'a, Vec<u8>>,
   slab_mark: &'a Cell<usize>,
@@ -236,8 +251,7 @@ impl ScratchGuard<'_> {
   ///
   /// When the wipe is on, this first zeroizes everything this guard wrote, so
   /// nothing from an earlier scope or from `DerefMut` can be read through the
-  /// new one. When it is off, the bytes stay, and the guard keeps the highest
-  /// mark its scopes reached.
+  /// new one. When it is off, the bytes stay.
   #[inline]
   pub fn scope(&mut self) -> ScratchScope<'_> {
     if self.wipe {
@@ -274,12 +288,10 @@ impl DerefMut for ScratchGuard<'_> {
 impl Drop for ScratchGuard<'_> {
   #[inline]
   fn drop(&mut self) {
-    let extent = self.extent();
     if self.wipe {
+      let extent = self.extent();
       wipe_prefix(&mut self.buf, extent);
       self.slab_mark.set(0);
-    } else {
-      self.slab_mark.set(extent);
     }
   }
 }
@@ -310,6 +322,7 @@ impl<'a> ScratchScope<'a> {
   /// Splits `n` bytes from the front of the remaining buffer, returning `None`
   /// without changing state if fewer than `n` bytes remain.
   #[inline]
+  #[must_use = "`None` means that nothing was taken"]
   pub fn take(&mut self, n: usize) -> Option<&'a mut [u8]> {
     if n > self.rest.len() {
       return None;

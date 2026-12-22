@@ -28,15 +28,16 @@ pub enum ScratchOp {
   WithWipe(bool),
 }
 
-/// Runs a [`ScratchSlab`] in lockstep with a reference byte buffer and mark.
+/// Runs a [`ScratchSlab`] in lockstep with the bytes its contract promises.
+///
+/// The model keeps no mark. With the wipe on, every access opens on zeros, so
+/// the model clears its whole buffer there. How little the slab really wipes is
+/// for the unit tests to pin.
 pub struct ScratchModel {
   slab: Option<ScratchSlab>,
   buf: Vec<u8>,
   len: usize,
-  mark: usize,
   wipe: bool,
-  /// Whether `wipe` has been continuously `true` since construction (S0).
-  s0_clean: bool,
   /// Whether a guard was `mem::forget`ted, leaving the `RefCell` borrowed.
   borrowed_forever: bool,
 }
@@ -52,15 +53,13 @@ impl ScratchModel {
       slab: Some(slab),
       buf: vec![0; len],
       len,
-      mark: 0,
       wipe,
-      s0_clean: wipe,
       borrowed_forever: false,
     }
   }
 
   /// Applies `op` and verifies visible bytes, `len`, `is_empty`, `remaining`,
-  /// busy refusals, and S0.
+  /// busy refusals, and that the wipe opens every access on zeros.
   pub fn apply(&mut self, op: &ScratchOp) -> Result<(), String> {
     match op {
       ScratchOp::Scope(takes) => self.run_scope(takes),
@@ -76,10 +75,12 @@ impl ScratchModel {
       ScratchOp::WithWipe(on) => {
         let slab = self.slab.take().expect("slab is present");
         self.slab = Some(slab.with_wipe(*on));
-        self.wipe = *on;
-        if !*on {
-          self.s0_clean = false;
+        // Turned on, it wipes everything. Turned off, it runs the wipe that is
+        // due, and nothing else was left. Unchanged, it does nothing.
+        if *on != self.wipe {
+          self.buf.fill(0);
         }
+        self.wipe = *on;
         Ok(())
       }
     }
@@ -90,20 +91,15 @@ impl ScratchModel {
     self.run_get_mut(&[])
   }
 
-  fn check_s0_if_clean(&self) -> Result<(), String> {
-    if self.s0_clean && self.buf.iter().any(|&b| b != 0) {
-      return Err("model bug: s0_clean true while model buffer is non-zero".into());
+  /// What every access does first when the wipe is on.
+  fn open(&mut self) {
+    if self.wipe {
+      self.buf.fill(0);
     }
-    Ok(())
   }
 
   fn run_scope(&mut self, takes: &[(usize, u8)]) -> Result<(), String> {
-    if self.wipe {
-      self.buf[..self.mark].fill(0);
-    }
-    self.mark = 0;
-    self.check_s0_if_clean()?;
-
+    self.open();
     let slab = self.slab.as_mut().expect("slab is present");
     if slab.len() != self.len || slab.is_empty() != (self.len == 0) {
       return Err(format!("slab len/is_empty mismatch: {}", slab.len()));
@@ -124,8 +120,8 @@ impl ScratchModel {
           if n > remaining {
             return Err(format!("take({n}) succeeded with {remaining} remaining"));
           }
-          if self.s0_clean && slice.iter().any(|&b| b != 0) {
-            return Err("S0 violated in scope::take".into());
+          if self.wipe && slice.iter().any(|&b| b != 0) {
+            return Err("scope::take is not zero with the wipe on".into());
           }
           let expected = &self.buf[taken..taken + n];
           if slice != expected {
@@ -134,7 +130,6 @@ impl ScratchModel {
           slice.fill(fill);
           self.buf[taken..taken + n].fill(fill);
           taken += n;
-          self.mark = self.mark.max(taken);
         }
         None => {
           if n <= remaining {
@@ -150,16 +145,11 @@ impl ScratchModel {
   }
 
   fn run_get_mut(&mut self, writes: &[(usize, u8)]) -> Result<(), String> {
-    if self.wipe {
-      self.buf[..self.mark].fill(0);
-    }
-    self.mark = self.len;
-    self.check_s0_if_clean()?;
-
+    self.open();
     let slab = self.slab.as_mut().expect("slab is present");
     let slice = slab.get_mut();
-    if self.s0_clean && slice.iter().any(|&b| b != 0) {
-      return Err("S0 violated in get_mut".into());
+    if self.wipe && slice.iter().any(|&b| b != 0) {
+      return Err("get_mut is not zero with the wipe on".into());
     }
     if slice != &self.buf[..] {
       return Err("get_mut slice mismatch".into());
@@ -183,19 +173,16 @@ impl ScratchModel {
     try_busy: bool,
     forget: bool,
   ) -> Result<(), String> {
-    let slab = self.slab.as_ref().expect("slab is present");
     if self.borrowed_forever {
+      let slab = self.slab.as_ref().expect("slab is present");
       if slab.try_borrow().unwrap_err() != ScratchBusy {
         return Err("expected ScratchBusy after forgotten guard".into());
       }
       return Ok(());
     }
 
-    if self.wipe {
-      self.buf[..self.mark].fill(0);
-    }
-    self.check_s0_if_clean()?;
-
+    self.open();
+    let slab = self.slab.as_ref().expect("slab is present");
     let mut guard = slab
       .try_borrow()
       .map_err(|e| format!("unexpected borrow error: {e}"))?;
@@ -205,8 +192,8 @@ impl ScratchModel {
     }
     let _ = format!("{slab:?}");
 
-    if self.s0_clean && guard.iter().any(|&b| b != 0) {
-      return Err("S0 violated in try_borrow".into());
+    if self.wipe && guard.iter().any(|&b| b != 0) {
+      return Err("try_borrow is not zero with the wipe on".into());
     }
     if *guard != self.buf[..] {
       return Err("guard deref mismatch on borrow".into());
@@ -216,17 +203,8 @@ impl ScratchModel {
       return Err("second try_borrow did not return ScratchBusy".into());
     }
 
-    // How far the guard's writes reach since they were last wiped.
-    let mut extent = 0_usize;
     for takes in scopes {
-      run_guard_scope(
-        &mut guard,
-        &mut self.buf,
-        &mut extent,
-        self.wipe,
-        self.s0_clean,
-        takes,
-      )?;
+      run_guard_scope(&mut guard, &mut self.buf, self.wipe, takes)?;
     }
 
     if read_deref && *guard != self.buf[..] {
@@ -234,7 +212,6 @@ impl ScratchModel {
     }
 
     if !writes.is_empty() {
-      extent = self.len;
       let slice = &mut *guard;
       if self.len > 0 {
         for &(pos, byte) in writes {
@@ -246,46 +223,28 @@ impl ScratchModel {
     }
 
     if !scope_after.is_empty() {
-      run_guard_scope(
-        &mut guard,
-        &mut self.buf,
-        &mut extent,
-        self.wipe,
-        self.s0_clean,
-        scope_after,
-      )?;
+      run_guard_scope(&mut guard, &mut self.buf, self.wipe, scope_after)?;
     }
 
     if forget {
       mem::forget(guard);
-      self.mark = self.len;
       self.borrowed_forever = true;
     } else {
       drop(guard);
-      if self.wipe {
-        self.buf[..extent].fill(0);
-        self.mark = 0;
-      } else {
-        self.mark = extent;
-      }
     }
     Ok(())
   }
 }
 
 /// Opens one scope on `guard` and runs `takes` in it, with `buf` in lockstep.
-/// `extent` is how far the guard's writes reach since they were last wiped.
 fn run_guard_scope(
   guard: &mut ScratchGuard<'_>,
   buf: &mut [u8],
-  extent: &mut usize,
   wipe: bool,
-  s0_clean: bool,
   takes: &[(usize, u8)],
 ) -> Result<(), String> {
   if wipe {
-    buf[..*extent].fill(0);
-    *extent = 0;
+    buf.fill(0);
   }
   let mut scope = guard.scope();
   let mut taken = 0_usize;
@@ -299,8 +258,8 @@ fn run_guard_scope(
         if n > remaining {
           return Err("guard scope take succeeded past remaining".into());
         }
-        if s0_clean && slice.iter().any(|&b| b != 0) {
-          return Err("S0 violated in a guard's scope::take".into());
+        if wipe && slice.iter().any(|&b| b != 0) {
+          return Err("a guard's scope::take is not zero with the wipe on".into());
         }
         let expected = &mut buf[taken..taken + n];
         if slice != expected {
@@ -309,7 +268,6 @@ fn run_guard_scope(
         slice.fill(fill);
         expected.fill(fill);
         taken += n;
-        *extent = (*extent).max(taken);
       }
       None => {
         if n <= remaining {

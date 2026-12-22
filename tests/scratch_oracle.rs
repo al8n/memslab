@@ -6,7 +6,7 @@
 mod counting;
 
 use counting::{Counting, Counts, measure};
-use memslab::{CheckoutError, ScratchSlab};
+use memslab::ScratchSlab;
 
 #[global_allocator]
 static A: Counting = Counting;
@@ -82,10 +82,23 @@ fn new_refuses_with_alloc_failed() {
   let (res, counts) = measure(|| ScratchSlab::new(64));
   assert_eq!(counts, Counts::default());
   match res {
-    Err(CheckoutError::Alloc(failed)) => assert_eq!(failed.bytes(), 64),
-    Err(other) => panic!("expected Alloc, got {other:?}"),
-    Ok(_) => panic!("expected Alloc failure, got Ok"),
+    Err(failed) => assert_eq!(failed.bytes(), 64),
+    Ok(_) => panic!("expected a refusal, got Ok"),
   }
+}
+
+#[test]
+fn drop_wipes_after_a_forgotten_guard() {
+  let slab = ScratchSlab::new(64).unwrap().with_wipe(true);
+  let mut guard = slab.try_borrow().unwrap();
+  guard[..SECRET.len()].copy_from_slice(SECRET);
+  std::mem::forget(guard);
+  // SAFETY: `[0, 12)` was initialized when `ScratchSlab::new` zeroed the
+  // buffer and overwritten with `SECRET`, then wiped on drop.
+  unsafe { counting::arm_probe(SECRET.len()) };
+  drop(slab);
+  let wiped = counting::take_probe().expect("probe caught the freed slab");
+  assert_eq!(&wiped[..SECRET.len()], &[0; 12]);
 }
 
 #[test]

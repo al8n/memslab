@@ -132,9 +132,11 @@ impl Oversize {
   }
 }
 
-/// The payload of [`CheckoutError::Alloc`]: the allocation the allocator
-/// refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An allocation the allocator refused: the payload of
+/// [`CheckoutError::Alloc`], and what a constructor returns when nothing else
+/// can go wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the allocator refused {bytes} bytes")]
 pub struct AllocFailed {
   bytes: usize,
 }
