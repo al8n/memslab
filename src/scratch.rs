@@ -172,7 +172,8 @@ impl ScratchSlab {
   ///
   /// On success, if the wipe is on, `[0, mark)` is zeroized first, and the
   /// slab's mark is raised to `len()` until the returned [`ScratchGuard`]
-  /// drops. A busy call returns [`ScratchBusy`] and touches nothing.
+  /// drops. With the wipe off, the marks mean nothing. A busy call returns
+  /// [`ScratchBusy`] and touches nothing.
   ///
   /// After `mem::forget` on a guard, every later call is busy for good.
   /// [`scope`](Self::scope), [`get_mut`](Self::get_mut) and the drop still

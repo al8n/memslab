@@ -109,8 +109,8 @@ fn turning_the_wipe_on_wipes_the_whole_buffer() {
     .take(12)
     .unwrap()
     .copy_from_slice(SECRET);
-  // The mark is down at 4 here, below everything that was written before.
   slab.scope().take(4).unwrap().fill(0x11);
+  // The mark is down at 4 here, below everything that was written before.
   let mut slab = slab.with_wipe(true);
   assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
 }
@@ -181,6 +181,23 @@ fn forgotten_guard_is_wiped() {
   }
   let mut scope = slab.scope();
   assert!(scope.take(64).unwrap().iter().all(|&b| b == 0));
+}
+
+/// A forgotten guard leaves the buffer borrowed for good. Turning the wipe on
+/// or off still reaches all of it.
+#[test]
+fn turning_the_wipe_after_a_forgotten_guard_wipes_the_whole_buffer() {
+  for on in [false, true] {
+    let slab = ScratchSlab::new(64).unwrap().with_wipe(!on);
+    let mut guard = slab.try_borrow().unwrap();
+    guard[..12].copy_from_slice(SECRET);
+    guard[52..].copy_from_slice(SECRET);
+    mem::forget(guard);
+    let mut slab = slab.with_wipe(on);
+    // The mark is at 0 now, so `get_mut` wipes nothing: the zeros are
+    // `with_wipe`'s own.
+    assert!(slab.get_mut().iter().all(|&b| b == 0), "turned to {on}");
+  }
 }
 
 #[test]
