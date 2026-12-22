@@ -745,6 +745,11 @@ shims! {
     )
   }
 
+  /// `LocalVecCache::accept_max`.
+  fn shim_vec_cache_accept_max(cache: &LocalVecCache) -> usize {
+    cache.accept_max()
+  }
+
   /// `LocalVecCache::stats`: `(cached, misses, full, undersized, oversized)`.
   fn shim_vec_cache_stats(cache: &LocalVecCache) -> (usize, u64, u64, u64, u64) {
     let s = cache.stats();
@@ -1528,6 +1533,10 @@ fn call_every_vec_cache_shim(wrong: &mut Vec<String>) -> usize {
     expect(
       "shim_vec_cache_config",
       shim_vec_cache_config(black_box(&cache)) == (2, 64, 128, zeroize),
+    );
+    expect(
+      "shim_vec_cache_accept_max",
+      shim_vec_cache_accept_max(black_box(&cache)) >= 128,
     );
     expect(
       "shim_vec_cache_stats initial",

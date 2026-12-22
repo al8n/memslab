@@ -62,10 +62,9 @@ impl VecCacheConfig {
   /// By default, `max_capacity` equals `capacity` and `zeroize_on_return` is
   /// `false`. Under the default cap, every cached buffer has `capacity` bytes
   /// (or the largest capacity `try_reserve_exact` built at startup), and any
-  /// `Vec` that grew is refused as [`Recycled::Oversized`] — in TLS mode an
-  /// omitted [`with_max_capacity`](Self::with_max_capacity) therefore loses one
-  /// cached slot for good per growth, counted in
-  /// [`VecCacheStats::oversized`].
+  /// `Vec` that grew is refused as [`Recycled::Oversized`]. Each refusal loses
+  /// one cached buffer for good, and [`VecCacheStats::oversized`] counts it.
+  /// Where a `Vec` may grow, set [`with_max_capacity`](Self::with_max_capacity).
   #[inline]
   pub const fn new(count: usize, capacity: usize) -> Self {
     Self {
@@ -79,9 +78,8 @@ impl VecCacheConfig {
   /// Sets the maximum capacity, in bytes, accepted by
   /// [`LocalVecCache::recycle`].
   ///
-  /// In TLS mode, where a `Vec` may grow once through an exempt window, pass
-  /// `2 * capacity` so grown buffers recycle as [`Recycled::Cached`] rather
-  /// than being refused as [`Recycled::Oversized`] and lost for good.
+  /// `2 * capacity` lets a `Vec` grow once and still be cached. rustls, for
+  /// one, writes its output into a `Vec` that it may have to grow.
   #[inline]
   #[must_use]
   pub const fn with_max_capacity(self, max_capacity: usize) -> Self {
