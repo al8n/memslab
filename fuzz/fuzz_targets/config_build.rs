@@ -12,9 +12,10 @@
 //!   as a `u32` LE, and the slot count as a `u16` LE.
 //!
 //! `resolve()` must equal the model: the classes, or the refusal and its
-//! payload. A configuration that resolves, and whose arenas, each rounded up
-//! to the arena alignment, total at most 64 MiB, is built, which must
-//! succeed. Each class then serves a checkout of its own capacity, and
+//! payload. A configuration that resolves has the footprint of its arenas, each
+//! rounded up to the arena alignment, and of two bytes for each slot, and what
+//! every pool takes besides. If its arenas total at most 64 MiB, it is built,
+//! which must succeed. Each class then serves a checkout of its own capacity, and
 //! `class_for` of its slot size names it. The 64 MiB bound keeps every build
 //! under libFuzzer's malloc limit, by default its 2048 MB RSS limit, which
 //! would report a larger arena as a crash.
@@ -24,7 +25,9 @@
 mod resolve_model;
 
 use libfuzzer_sys::fuzz_target;
-use memslab::{BuildError, ClassFault, ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
+use memslab::{
+  BuildError, ClassFault, ClassSpec, HeapFallback, LocalSlabPool, PoolConfig, ResolvedConfig,
+};
 use resolve_model::{Refusal, expect_resolve};
 
 /// The most arena bytes a configuration may total for the target to build it.
@@ -51,6 +54,19 @@ fn refusal(refused: BuildError) -> Refusal {
     BuildError::ArenaTooLarge(payload) => fault("ArenaTooLarge", payload),
     other => panic!("a refusal resolve never makes: {other}"),
   }
+}
+
+/// The bytes of the arenas of `resolved`, and of their free stacks.
+fn arenas_and_stacks(resolved: &ResolvedConfig) -> (u128, u128) {
+  let align = resolved.arena_align() as u128;
+  resolved
+    .classes()
+    .iter()
+    .fold((0, 0), |(arenas, stacks), spec| {
+      let slots = u128::from(spec.slots());
+      let arena = (u128::from(spec.slot_size()) * slots).div_ceil(align) * align;
+      (arenas + arena, stacks + slots * 2)
+    })
 }
 
 fuzz_target!(|bytes: &[u8]| {
@@ -104,10 +120,8 @@ fuzz_target!(|bytes: &[u8]| {
   }
 
   // `max(host page, 4096)`: the default configuration's arena alignment.
-  let page = PoolConfig::new()
-    .resolve()
-    .expect("the default resolves")
-    .arena_align();
+  let default = PoolConfig::new().resolve().expect("the default resolves");
+  let page = default.arena_align();
   let given = list.as_ref().map_or(0, Vec::len);
   let expected = expect_resolve(list.as_deref(), given, slot_align, page);
   let resolved = config.resolve();
@@ -126,14 +140,13 @@ fuzz_target!(|bytes: &[u8]| {
   let Ok(resolved) = resolved else {
     return;
   };
-  let arena_align = resolved.arena_align() as u128;
-  let total: u128 = resolved
-    .classes()
-    .iter()
-    .map(|spec| {
-      (u128::from(spec.slot_size()) * u128::from(spec.slots())).div_ceil(arena_align) * arena_align
-    })
-    .sum();
+  let (total, stacks) = arenas_and_stacks(&resolved);
+  let (default_total, default_stacks) = arenas_and_stacks(&default);
+  assert_eq!(
+    resolved.footprint() as u128 - total - stacks,
+    default.footprint() as u128 - default_total - default_stacks,
+    "what a pool takes besides does not depend on its configuration"
+  );
   if total > MAX_ARENA_BYTES {
     return;
   }
