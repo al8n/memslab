@@ -70,6 +70,7 @@ impl VecCacheModel {
       assert_eq!(cache.recycle(v), Recycled::Cached);
     }
     let accept_max = config.max_capacity().max(built_max);
+    assert_eq!(cache.accept_max(), accept_max);
     Self {
       cache,
       config,

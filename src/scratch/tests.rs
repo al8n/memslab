@@ -1,10 +1,15 @@
 use core::mem;
-use std::format;
+use std::{format, panic};
 
 use super::{ScratchGuard, ScratchScope, ScratchSlab};
 use crate::ScratchBusy;
 
 const SECRET: &[u8; 12] = b"SECRETSECRET";
+
+/// Panics, as the user of a scope or a guard may.
+fn unwind() {
+  panic!("the caller unwinds")
+}
 
 #[test]
 fn scope_wipes_the_previous_scope_mark() {
@@ -117,6 +122,27 @@ fn each_scope_of_one_guard_opens_on_zeros_when_the_wipe_is_on() {
 
   guard[40..52].copy_from_slice(SECRET);
   assert!(guard.scope().take(64).unwrap().iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_panic_that_unwinds_leaves_the_next_access_on_zeros() {
+  let mut slab = ScratchSlab::new(64).unwrap().with_wipe(true);
+  let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    slab.scope().take(12).unwrap().copy_from_slice(SECRET);
+    unwind();
+  }));
+  assert!(unwound.is_err());
+  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+
+  let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    let mut guard = slab.try_borrow().unwrap();
+    guard.scope().take(12).unwrap().copy_from_slice(SECRET);
+    guard[52..].copy_from_slice(SECRET);
+    unwind();
+  }));
+  assert!(unwound.is_err());
+  // The guard's drop ran while unwinding: the slab is free again, and clean.
+  assert!(slab.try_borrow().unwrap().iter().all(|&b| b == 0));
 }
 
 #[test]

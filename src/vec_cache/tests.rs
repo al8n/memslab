@@ -72,7 +72,7 @@ fn taken_vecs_are_empty_and_in_range() {
   while let Some(v) = cache.take() {
     assert!(v.is_empty());
     assert!(v.capacity() >= cfg.capacity());
-    assert!(v.capacity() <= cache.accept_max);
+    assert!(v.capacity() <= cache.accept_max());
     held.push(v);
   }
   assert_eq!(held.len(), 4);
@@ -85,12 +85,13 @@ fn taken_vecs_are_empty_and_in_range() {
 #[test]
 fn recycle_follows_the_table_in_order() {
   let cache = LocalVecCache::new(VecCacheConfig::new(1, 128).with_max_capacity(256)).unwrap();
+  assert!(cache.accept_max() >= 256);
   // Stack is full right after construction.
   // 1. Undersized wins even when full.
   let small = Vec::with_capacity(64);
   assert_eq!(cache.recycle(small), Recycled::Undersized);
   // 2. Oversized wins even when full.
-  let big = Vec::with_capacity(cache.accept_max + 1);
+  let big = Vec::with_capacity(cache.accept_max() + 1);
   assert_eq!(cache.recycle(big), Recycled::Oversized);
   // 3. In-range when full -> Full.
   let in_range = Vec::with_capacity(192);
@@ -137,7 +138,7 @@ fn stats_count_each_refusal() {
   assert_eq!(cache.recycle(Vec::with_capacity(32)), Recycled::Undersized);
   assert_eq!(cache.recycle(Vec::with_capacity(16)), Recycled::Undersized);
   assert_eq!(
-    cache.recycle(Vec::with_capacity(cache.accept_max + 1)),
+    cache.recycle(Vec::with_capacity(cache.accept_max() + 1)),
     Recycled::Oversized
   );
   assert_eq!(cache.recycle(held), Recycled::Cached);

@@ -96,6 +96,10 @@ impl VecCacheConfig {
   ///
   /// The cache's drop has nothing left to wipe: every block in it was wiped on
   /// the way in, or was never handed out.
+  ///
+  /// The wipe reaches only what comes back. It does not cover a block that a
+  /// growing `Vec` left behind, a `Vec` that is dropped instead of recycled, or
+  /// one that an [`InFlightVec`] leaked.
   #[inline]
   #[must_use]
   pub const fn with_zeroize_on_return(self, on: bool) -> Self {
@@ -141,8 +145,8 @@ pub enum Recycled {
   Full,
   /// The `Vec`'s capacity was below `config.capacity()`; it was dropped.
   Undersized,
-  /// The `Vec`'s capacity exceeded `max(config.max_capacity(), built_max)`; it
-  /// was dropped.
+  /// The `Vec`'s capacity exceeded [`LocalVecCache::accept_max`]; it was
+  /// dropped.
   Oversized,
 }
 
@@ -257,11 +261,20 @@ impl LocalVecCache {
     })
   }
 
+  /// The largest capacity [`recycle`](Self::recycle) accepts, in bytes: the
+  /// larger of [`VecCacheConfig::max_capacity`] and the largest capacity the
+  /// allocator gave a buffer in [`new`](Self::new).
+  #[inline]
+  pub const fn accept_max(&self) -> usize {
+    self.accept_max
+  }
+
   /// Pops the most recently recycled `Vec<u8>`, returning `None` if the cache
   /// is empty.
   ///
-  /// Every returned `Vec<u8>` has `len() == 0` and capacity in
-  /// `[config.capacity(), accept_max]`. Allocates and frees nothing.
+  /// Every returned `Vec<u8>` has `len() == 0` and a capacity from
+  /// `config.capacity()` to [`accept_max`](Self::accept_max). Allocates and
+  /// frees nothing.
   #[inline]
   #[must_use]
   pub fn take(&self) -> Option<Vec<u8>> {

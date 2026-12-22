@@ -208,6 +208,10 @@ impl fmt::Debug for ScratchSlab {
 /// the whole buffer if `DerefMut` was used, or `[0, mark)` otherwise. When it
 /// was off, its `Drop` hands that extent to the slab, so a wipe turned on later
 /// still covers it.
+///
+/// `Deref` and `DerefMut` wipe nothing: they show what this guard's own scopes
+/// wrote. A worker that keeps one guard for several connections opens a new
+/// scope for each, and does not reach the buffer through them in between.
 pub struct ScratchGuard<'a> {
   buf: RefMut<'a, Vec<u8>>,
   slab_mark: &'a Cell<usize>,
