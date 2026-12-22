@@ -1,8 +1,8 @@
 use std::string::ToString;
 
 use super::{
-  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
-  Oversize, RelocateError, TooManyClasses, Underflow,
+  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, LockRefused,
+  NoSpace, Oversize, RelocateError, TooManyClasses, Underflow,
 };
 use crate::SizeClass;
 
@@ -144,6 +144,18 @@ fn build_error_display() {
       BuildError::Alloc(ClassFault::new(0, 4096, 2)),
       "class 0: the allocator refused 2 slots of 4096 bytes",
     ),
+    (
+      BuildError::Lock(LockRefused::new(13_631_488, Some(8_388_608))),
+      "locking the arenas needs 13631488 bytes, and RLIMIT_MEMLOCK allows this process 8388608 bytes in all",
+    ),
+    (
+      BuildError::Lock(LockRefused::new(4096, None)),
+      "locking the arenas needs 4096 bytes, and RLIMIT_MEMLOCK allows this process any amount",
+    ),
+    (
+      BuildError::LockUnsupported,
+      "arenas can be locked into memory only with `std` on Linux",
+    ),
   ];
   for (error, display) in cases {
     assert_eq!(error.to_string(), display);
@@ -159,6 +171,8 @@ fn build_error_payload_accessors() {
     (fault.position(), fault.slot_size(), fault.slots()),
     (3, 8192, 17)
   );
+  let refused = LockRefused::new(65_536, Some(4096));
+  assert_eq!((refused.needed(), refused.allowed()), (65_536, Some(4096)));
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
