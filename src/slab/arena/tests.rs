@@ -1,44 +1,44 @@
 use std::vec::Vec;
 
-use super::{Arena, Arenas, Slot};
-use crate::{BuildError, ClassFault, PoolConfig, SizeClass, SlotId};
+use super::{Arena, Arenas, Residency, Slot, memory};
+use crate::{BuildError, ClassFault, ClassSpec, PoolConfig, ResolvedConfig, SizeClass, SlotId};
 
 /// An arena of `slots` slots of `slot_size` bytes, at 4096, as class 0.
 fn arena(slot_size: u32, slots: u16) -> Arena {
-  Arena::new(slot_size, slots, 4096, 0).unwrap()
+  Arena::new(slot_size, slots, 4096, 0, Residency::default()).unwrap()
 }
 
 #[test]
 fn new_refuses_zero_size_and_zero_slots() {
   assert_eq!(
-    Arena::new(0, 1, 4096, 0).err(),
+    Arena::new(0, 1, 4096, 0, Residency::default()).err(),
     Some(BuildError::SlotSize(ClassFault::new(0, 0, 1)))
   );
   assert_eq!(
-    Arena::new(4096, 0, 4096, 3).err(),
+    Arena::new(4096, 0, 4096, 3, Residency::default()).err(),
     Some(BuildError::SlotCount(ClassFault::new(3, 4096, 0)))
   );
   // Each refusal was due: the same class with the field corrected builds.
-  assert!(Arena::new(4096, 1, 4096, 0).is_ok());
+  assert!(Arena::new(4096, 1, 4096, 0, Residency::default()).is_ok());
 }
 
 #[test]
 fn new_refuses_a_layout_it_cannot_make() {
   assert_eq!(
-    Arena::new(4096, 1, 3, 0).err(),
+    Arena::new(4096, 1, 3, 0, Residency::default()).err(),
     Some(BuildError::ArenaTooLarge(ClassFault::new(0, 4096, 1)))
   );
   assert!(matches!(
-    Arena::new(4096, 1, 0, 0),
+    Arena::new(4096, 1, 0, 0, Residency::default()),
     Err(BuildError::ArenaTooLarge(_))
   ));
   #[cfg(target_pointer_width = "32")]
   assert!(matches!(
-    Arena::new(1 << 20, 4096, 4096, 0),
+    Arena::new(1 << 20, 4096, 4096, 0, Residency::default()),
     Err(BuildError::ArenaTooLarge(_))
   ));
   // Each refusal was due: the same class at a power-of-two alignment builds.
-  assert!(Arena::new(4096, 1, 4096, 0).is_ok());
+  assert!(Arena::new(4096, 1, 4096, 0, Residency::default()).is_ok());
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn reuse_is_lifo() {
 #[test]
 fn slot_addresses_are_base_plus_id_times_size() {
   let a = arena(4096, 4);
-  let base = a.base.addr().get();
+  let base = a.memory.base().addr().get();
   let out: Vec<Slot> = (0..4).map(|_| a.pop().unwrap()).collect();
   for (k, slot) in out.iter().enumerate() {
     let addr = slot.ptr().addr().get();
@@ -104,7 +104,7 @@ fn slot_addresses_are_base_plus_id_times_size() {
 #[test]
 fn slot_matches_is_exact() {
   let a = arena(4096, 4);
-  let base = a.base.addr().get();
+  let base = a.memory.base().addr().get();
   assert!(a.slot_matches(base + 2 * 4096, 2));
   assert!(!a.slot_matches(base + 2 * 4096 + 1, 2));
   assert!(!a.slot_matches(base + 2 * 4096 - 1, 2));
@@ -188,7 +188,7 @@ fn push_refuses_an_id_outside_the_arena_at_its_formula_address() {
   // Id 2 at `base + 2 * 4096`: the formula holds, so only `id < slots` can
   // refuse it.
   let forged = Slot {
-    ptr: y.base.map_addr(|a| a.saturating_add(2 * 4096)),
+    ptr: y.memory.base().map_addr(|a| a.saturating_add(2 * 4096)),
     len: 4096,
     id: SlotId::new(2),
   };
@@ -204,7 +204,7 @@ fn push_refuses_into_a_full_stack() {
   // Id 0 at its true address: only the room test, which is the index test
   // (I4), can refuse it.
   let forged = Slot {
-    ptr: y.base,
+    ptr: y.memory.base(),
     len: 4096,
     id: SlotId::new(0),
   };
@@ -254,6 +254,231 @@ fn arenas_build_every_class_and_pick_the_smallest_fit() {
       "{len}"
     );
   }
+}
+
+/// The 4 KiB blocks of `slot`, each compared whole, which miri does fast.
+fn blocks_of(slot: &Slot) -> impl Iterator<Item = &[u8]> {
+  let len = usize::try_from(slot.len()).unwrap();
+  // SAFETY: the slot is out, and every caller wrote all of it since the arena
+  // was made. Only `slot` refers to it.
+  let bytes = unsafe { core::slice::from_raw_parts(slot.ptr().as_ptr(), len) };
+  bytes.chunks(4096)
+}
+
+/// Writes `byte` over all of `slot`.
+fn fill(slot: &Slot, byte: u8) {
+  let len = usize::try_from(slot.len()).unwrap();
+  // SAFETY: the slot is out, and only `slot` refers to it.
+  unsafe { slot.ptr().write_bytes(byte, len) };
+}
+
+/// Whether the 4 KiB block at `offset` of an arena goes back when the slots of
+/// `chosen` do, from the definition: every byte of its page must belong to a
+/// chosen slot.
+fn goes_back(chosen: &[u16], slot_size: usize, slots: usize, page: usize, offset: usize) -> bool {
+  let start = offset / page * page;
+  (start..start + page).step_by(4096).all(|byte| {
+    let id = byte / slot_size;
+    id < slots && chosen.iter().any(|&chosen| usize::from(chosen) == id)
+  })
+}
+
+/// Fills an arena, returns some slots, trims, and looks at every byte: a slot
+/// that is out keeps all of it, and a free slot loses exactly the pages of the
+/// definition. The page is the one the arena's memory has, which `align` sets
+/// where the memory is the allocator's.
+fn trim_case(slot_size: u32, slots: u16, align: usize, back: &[u16], keep: u16) {
+  let case = std::format!("{slots} x {slot_size}, at {align}, back {back:?}, keep {keep}");
+  let a = Arena::new(slot_size, slots, align, 0, Residency::default()).unwrap();
+  let mut out: Vec<Option<Slot>> = (0..slots).map(|_| a.pop()).collect();
+  // The byte that slot `id` is full of: never zero.
+  let byte = |id: usize| (id % 255) as u8 + 1;
+  for (id, slot) in out.iter().enumerate() {
+    fill(slot.as_ref().unwrap(), byte(id));
+  }
+  for &id in back {
+    a.push(out[usize::from(id)].take().unwrap());
+  }
+
+  let trimmed = a.trim(keep);
+
+  for (id, slot) in out.iter().enumerate() {
+    if let Some(slot) = slot {
+      let kept = blocks_of(slot).all(|block| block == [byte(id); 4096]);
+      assert!(kept, "{case}: slot {id}, which is out, lost bytes");
+    }
+  }
+  // The ones that came back first go, and the `keep` last ones stay.
+  let cold = back.len().saturating_sub(usize::from(keep));
+  let mut chosen = back[..cold].to_vec();
+  let (size, count) = (usize::try_from(slot_size).unwrap(), usize::from(slots));
+  let gone =
+    |offset: usize| memory::TRIMS && goes_back(&chosen, size, count, a.memory.page(), offset);
+  let blocks = (0..size * count).step_by(4096);
+  let whole = (0..count).filter(|id| (id * size..(id + 1) * size).step_by(4096).all(&gone));
+  assert_eq!(
+    (trimmed.bytes(), trimmed.slots() as usize),
+    (
+      blocks.filter(|&offset| gone(offset)).count() * 4096,
+      whole.count()
+    ),
+    "{case}"
+  );
+  // The kept slots come out first, the last one returned ahead of the others,
+  // and then the ones the trim went through, lowest id first.
+  let mut order: Vec<u16> = back[cold..].iter().rev().copied().collect();
+  let mut seen = Vec::new();
+  while let Some(slot) = a.pop() {
+    let id = usize::from(slot.id().get());
+    for (index, block) in blocks_of(&slot).enumerate() {
+      let want = if gone(id * size + index * 4096) {
+        0
+      } else {
+        byte(id)
+      };
+      assert!(
+        block == [want; 4096],
+        "{case}: free slot {id}, block {index}"
+      );
+    }
+    seen.push(slot.id().get());
+    out[id] = Some(slot);
+  }
+  if memory::TRIMS {
+    chosen.sort_unstable();
+  } else {
+    chosen.reverse();
+  }
+  order.append(&mut chosen);
+  assert_eq!(seen, order, "{case}");
+  for slot in out {
+    a.push(slot.unwrap());
+  }
+  assert!(a.is_full());
+}
+
+/// Slots smaller than a page, equal to it, larger than it, and out of step
+/// with it.
+#[test]
+fn trim_takes_whole_pages_of_free_slots_and_nothing_else() {
+  for (slot_size, slots, align) in [
+    (4096, 12, 4096),
+    (4096, 12, 16_384),
+    (4096, if cfg!(miri) { 20 } else { 40 }, 65_536),
+    (12_288, 9, 16_384),
+    (20_480, 13, 65_536),
+    (65_536, 3, 16_384),
+    (98_304, 3, 65_536),
+  ] {
+    // One slot stays out: the first, one inside, or the last.
+    for stays in [0, slots / 2, slots - 1] {
+      let back: Vec<u16> = (0..slots).filter(|&id| id != stays).collect();
+      trim_case(slot_size, slots, align, &back, 0);
+    }
+    // All of them back, in an order that is not theirs, and some are kept. No
+    // count above is a multiple of 7, so this order has each slot once.
+    let mixed: Vec<u16> = (0..slots).map(|k| (k * 7 + 3) % slots).collect();
+    for keep in [0, 1, slots / 3, slots, u16::MAX] {
+      trim_case(slot_size, slots, align, &mixed, keep);
+    }
+    // None of them back.
+    trim_case(slot_size, slots, align, &[], 0);
+  }
+}
+
+/// A second trim finds the same slots, and an arena that was never used gives
+/// back all of itself: a report counts pages, not what they held.
+#[test]
+fn a_trim_can_be_repeated() {
+  let a = arena(65_536, 3);
+  let first = a.trim(0);
+  assert_eq!(a.trim(0), first);
+  if memory::TRIMS {
+    assert_eq!((first.slots(), first.bytes()), (3, 3 * 65_536));
+  }
+  assert!(a.is_full());
+}
+
+/// Every byte that `prefault` writes, seen through the slots. Under miri, a
+/// page that it missed is a read of uninitialized memory.
+#[cfg(not(any(memslab_msan, memslab_memcheck)))]
+#[test]
+fn prefault_writes_a_byte_into_every_page() {
+  let residency = Residency {
+    prefault: true,
+    ..Residency::default()
+  };
+  let a = Arena::new(12_288, 3, 65_536, 0, residency).unwrap();
+  let slots: Vec<Slot> = (0..3).map(|_| a.pop().unwrap()).collect();
+  for slot in &slots {
+    for block in 0..3 {
+      // SAFETY: `block * 4096` is inside the slot, which is out.
+      let byte = unsafe { slot.ptr().add(block * 4096) };
+      // SAFETY: `prefault` wrote the first byte of each 4 KiB of the arena.
+      let found = unsafe { byte.read_volatile() };
+      assert_eq!(found, 0);
+    }
+  }
+  for slot in slots {
+    a.push(slot);
+  }
+}
+
+/// A mapped arena is locked, and every other refuses.
+#[test]
+fn a_lock_is_had_or_is_an_error() {
+  let residency = Residency {
+    lock: Some(4096),
+    ..Residency::default()
+  };
+  let locked = Arena::new(4096, 1, 4096, 0, residency);
+  let mapped = cfg!(all(
+    feature = "std",
+    target_os = "linux",
+    not(miri),
+    not(memslab_heap_arenas)
+  ));
+  let refused = (!mapped).then_some(BuildError::LockUnsupported);
+  assert_eq!(locked.err(), refused);
+}
+
+fn resolved(classes: &[ClassSpec], page: usize) -> ResolvedConfig {
+  let config = PoolConfig::new().with_classes(classes);
+  config.resolve_with_page(page).unwrap()
+}
+
+/// What `footprint` adds up is what the arenas have.
+#[test]
+fn footprint_is_what_the_arenas_take() {
+  let host = PoolConfig::new().resolve().unwrap().arena_align();
+  for classes in [
+    &[ClassSpec::new(4096, 1)][..],
+    &[ClassSpec::new(4096, 3), ClassSpec::new(12_288, 5)],
+    &[ClassSpec::new(20_480, 7), ClassSpec::new(1 << 20, 2)],
+  ] {
+    let config = resolved(classes, host);
+    let arenas = Arenas::new(&config).unwrap();
+    let taken: usize = arenas
+      .classes
+      .iter()
+      .flatten()
+      .map(|arena| arena.memory.len() + arena.free.capacity() * size_of::<u16>())
+      .sum();
+    assert_eq!(Arenas::footprint(&config), taken, "{classes:?}");
+  }
+}
+
+/// On 64 KiB pages the arenas are whole pages of that size.
+#[test]
+fn footprint_counts_whole_pages() {
+  let config = resolved(
+    &[ClassSpec::new(4096, 3), ClassSpec::new(65_536, 2)],
+    65_536,
+  );
+  assert_eq!(
+    Arenas::footprint(&config),
+    65_536 + 2 * 65_536 + (3 + 2) * size_of::<u16>()
+  );
 }
 
 /// U2's leak branch (§3.3): an arena dropped while one of its `Slot`s is out is

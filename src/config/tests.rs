@@ -60,6 +60,7 @@ fn pool_config_new_is_the_default() {
   assert!(!cfg.zeroize_on_return());
   assert_eq!(cfg.heap_fallback(), HeapFallback::OversizeAndExhausted);
   assert_eq!(cfg.max_heap_len(), 16 << 20);
+  assert_eq!((cfg.prefault(), cfg.lock()), (false, false));
 }
 
 #[test]
@@ -69,7 +70,12 @@ fn builders_set_what_accessors_read() {
     .with_zeroize_on_return(true)
     .with_heap_fallback(HeapFallback::Never)
     .with_max_heap_len(1 << 20)
+    .with_prefault(true)
+    .with_lock(true)
     .with_classes(&[exact(8192, 4)]);
+  assert!(cfg.prefault() && cfg.lock());
+  assert!(!cfg.with_prefault(false).prefault());
+  assert!(!cfg.with_lock(false).lock());
   assert_eq!(cfg.slot_align(), 8192);
   assert!(cfg.zeroize_on_return());
   assert_eq!(cfg.heap_fallback(), HeapFallback::Never);
@@ -311,6 +317,11 @@ fn resolved_config_carries_the_settings() {
   assert!(resolved.zeroize_on_return());
   assert_eq!(resolved.heap_fallback(), HeapFallback::Oversize);
   assert_eq!(resolved.max_heap_len(), 12_345);
+  assert_eq!((resolved.prefault(), resolved.lock()), (false, false));
+  let resolved = ok(cfg.with_prefault(true), 4096);
+  assert_eq!((resolved.prefault(), resolved.lock()), (true, false));
+  let resolved = ok(cfg.with_lock(true), 4096);
+  assert_eq!((resolved.prefault(), resolved.lock()), (false, true));
 }
 
 #[test]

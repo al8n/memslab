@@ -5,10 +5,10 @@
 //!
 //! This module is a capsule (design §4). Only it builds a lease, through two
 //! builders:
-//! - `SlabLease::from_slot`, which is private to this module. Its one caller,
-//!   `SlabLease::checkout_class`, pops the `Slot` from `pool.arenas` itself and
-//!   passes that same pool, whose `Rc` the lease clones. So no caller can pair
-//!   a `Slot` with another pool;
+//! - `SlabLease::from_slot`, which is private to this module. Its two callers,
+//!   `SlabLease::checkout_class` and `SlabLease::checkout_slot`, pop the `Slot`
+//!   from `pool.arenas` themselves and pass that same pool, whose `Rc` the lease
+//!   clones. So no caller can pair a `Slot` with another pool;
 //! - `SlabLease::from_heap`, which takes a [`HeapParts`]: a heap buffer's raw
 //!   parts, and the `Rc` of the pool that allocated for it. Only `heap_parts`
 //!   makes one, and it is affine, so no caller can forge one or hand one
@@ -113,13 +113,14 @@
 //!   reads the slot's first byte after it pushed the slot back, which ASan
 //!   reports once free slots are poisoned.
 
-use core::{cell::Cell, fmt, mem, mem::MaybeUninit, ptr, ptr::NonNull, slice};
+use core::{alloc::Layout, cell::Cell, fmt, mem, mem::MaybeUninit, ptr, ptr::NonNull, slice};
 use std::{rc::Rc, vec::Vec};
 
 use zeroize::Zeroize;
 
 use super::{
   arena::{Arena, Arenas, Slot},
+  pages::Trimmed,
   pool::{checkout_from, miss},
 };
 use crate::{
@@ -131,6 +132,9 @@ use crate::{
 /// The `flags` bit for `zeroize_on_return`.
 const ZEROIZE: u8 = 1;
 
+/// The `flags` bit for arenas that are locked into memory.
+const LOCKED: u8 = 2;
+
 /// What a pool's handles and its leases share: the arenas, the settings, and
 /// the fallback counters.
 pub(crate) struct PoolInner {
@@ -139,7 +143,7 @@ pub(crate) struct PoolInner {
   arenas: Arenas,
   /// The slot alignment, in bytes.
   slot_align: usize,
-  /// `ZEROIZE`, or nothing.
+  /// `ZEROIZE` and `LOCKED`, each if the pool was asked for it.
   flags: u8,
   /// What the pool does with a request its classes cannot serve.
   fallback: HeapFallback,
@@ -155,14 +159,16 @@ impl PoolInner {
   /// The arenas and settings of `config`.
   #[inline]
   pub(crate) fn new(config: &ResolvedConfig) -> Result<PoolInner, BuildError> {
+    let zeroize = if config.zeroize_on_return() {
+      ZEROIZE
+    } else {
+      0
+    };
+    let locked = if config.lock() { LOCKED } else { 0 };
     Ok(PoolInner {
       arenas: Arenas::new(config)?,
       slot_align: config.slot_align(),
-      flags: if config.zeroize_on_return() {
-        ZEROIZE
-      } else {
-        0
-      },
+      flags: zeroize | locked,
       fallback: config.heap_fallback(),
       max_heap_len: config.max_heap_len(),
       exhausted: [const { Cell::new(0) }; MAX_CLASSES],
@@ -170,10 +176,32 @@ impl PoolInner {
     })
   }
 
+  /// The bytes that a pool of `config` takes: its arenas and their stacks, and
+  /// the block of the `Rc` that its handles and leases share. It saturates.
+  #[inline]
+  pub(crate) fn footprint(config: &ResolvedConfig) -> usize {
+    // The `Rc`'s block holds two counts before its value, laid out as in C.
+    let block = Layout::new::<[usize; 2]>()
+      .extend(Layout::new::<PoolInner>())
+      .map_or(usize::MAX, |(block, _)| block.pad_to_align().size());
+    Arenas::footprint(config).saturating_add(block)
+  }
+
   /// The arenas.
   #[inline]
   pub(crate) fn arenas(&self) -> &Arenas {
     &self.arenas
+  }
+
+  /// Gives the memory of free slots back to the system, all but `keep` free
+  /// slots of each class. A locked pool gives nothing back: the system would
+  /// refuse every page of it.
+  #[inline]
+  pub(crate) fn trim(&self, keep: u16) -> Trimmed {
+    if self.locked() {
+      return Trimmed::default();
+    }
+    self.arenas.trim(keep)
   }
 
   /// The slot alignment, in bytes.
@@ -187,6 +215,12 @@ impl PoolInner {
   #[inline]
   pub(crate) fn zeroize_on_return(&self) -> bool {
     self.flags & ZEROIZE != 0
+  }
+
+  /// Whether the arenas are locked into memory.
+  #[inline]
+  pub(crate) fn locked(&self) -> bool {
+    self.flags & LOCKED != 0
   }
 
   /// What the pool does with a request its classes cannot serve.
@@ -316,11 +350,20 @@ impl SlabLease {
     }
   }
 
+  /// `checkout_slot`: a lease over a slot popped from `class`'s arena of
+  /// `pool`, or `None` when the pool has no such class or no slot of it is
+  /// free. It asks nothing of the miss handler, and so of the fallback.
+  #[inline]
+  pub(crate) fn checkout_slot(pool: &Rc<PoolInner>, class: SizeClass) -> Option<SlabLease> {
+    let slot = pool.arenas.get(class)?.pop()?;
+    Some(Self::from_slot(pool, slot, class))
+  }
+
   /// A lease over `slot`, which `class`'s arena of `pool` popped, with an
   /// empty window.
   ///
-  /// It is private to this capsule, and its one caller passes the pool it
-  /// popped `slot` from: this is where U0 pairs each `Slot` with its pool.
+  /// It is private to this capsule, and its callers pass the pool they popped
+  /// `slot` from: this is where U0 pairs each `Slot` with its pool.
   #[inline]
   fn from_slot(pool: &Rc<PoolInner>, slot: Slot, class: SizeClass) -> SlabLease {
     SlabLease {

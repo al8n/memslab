@@ -67,12 +67,17 @@ mod traits;
 #[allow(unsafe_code)]
 mod heap;
 
-// The slab pool. Its capsules are its child modules `arena` and `lease`.
+// The slab pool. Its capsules are its child modules `mapped`, `allocated`,
+// `arena` and `lease`.
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod slab;
 
-// A capsule (design §4), under CI's ASan cfg only: the poison calls (U12).
-#[cfg(all(memslab_asan_poison, any(feature = "std", feature = "alloc")))]
+// A capsule (design §4), under the cfgs of CI's memory tools only: what the
+// pool tells the tool it runs under (U12 and U19).
+#[cfg(all(
+  any(memslab_asan_poison, memslab_msan, memslab_memcheck),
+  any(feature = "std", feature = "alloc")
+))]
 #[allow(unsafe_code)]
 mod sanitize;
 
@@ -83,8 +88,8 @@ mod vec_cache;
 
 pub use config::{ClassSpec, HeapFallback, PoolConfig, ResolvedConfig, SizeClass, SlotId};
 pub use error::{
-  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, NoSpace,
-  Oversize, RelocateError, TooManyClasses, Underflow,
+  AllocFailed, BadAlign, BuildError, CheckoutError, ClassFault, FillError, LeaseError, LockRefused,
+  NoSpace, Oversize, RelocateError, TooManyClasses, Underflow,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
@@ -100,7 +105,7 @@ pub use scratch::{ScratchGuard, ScratchScope, ScratchSlab};
 pub use slab::__build_arenas_and_drop;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-pub use slab::{ClassStats, LocalSlabPool, SlabLease};
+pub use slab::{ClassStats, LocalSlabPool, SlabLease, Trimmed};
 pub use traits::{BufLease, BufPool};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]

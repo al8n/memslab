@@ -28,8 +28,9 @@ pub enum CheckoutError {
 /// Why a pool configuration was refused.
 ///
 /// Every check runs when the configuration is resolved, on any thread. Only
-/// [`Alloc`](Self::Alloc), the allocation of an arena, waits for the pool to
-/// be built.
+/// [`Alloc`](Self::Alloc), [`Lock`](Self::Lock) and
+/// [`LockUnsupported`](Self::LockUnsupported), which are about the arenas'
+/// memory, wait for the pool to be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
@@ -81,7 +82,8 @@ pub enum BuildError {
     .0.slot_size()
   )]
   ArenaTooLarge(ClassFault),
-  /// The allocator refused the class's arena or its free stack.
+  /// The allocator, or the system, refused the class's arena or its free
+  /// stack.
   #[error(
     "class {}: the allocator refused {} slots of {} bytes",
     .0.position(),
@@ -89,6 +91,13 @@ pub enum BuildError {
     .0.slot_size()
   )]
   Alloc(ClassFault),
+  /// The process may not lock as much memory as the pool's arenas take.
+  #[error("{0}")]
+  Lock(LockRefused),
+  /// The pool was asked to lock its arenas into memory, and they come from the
+  /// global allocator, as they do everywhere but with `std` on Linux.
+  #[error("arenas can be locked into memory only with `std` on Linux")]
+  LockUnsupported,
 }
 
 /// Why a [`BufLease`](crate::BufLease) window operation was refused. The
@@ -236,6 +245,56 @@ impl ClassFault {
   #[inline]
   pub const fn slots(&self) -> u16 {
     self.slots
+  }
+}
+
+/// The payload of [`BuildError::Lock`]: how much memory the pool needed to
+/// lock, and how much this process may lock.
+///
+/// The system gives the same answer when the process has too many mappings. So
+/// if [`allowed`](Self::allowed) is `None`, or well above what the process has
+/// locked and [`needed`](Self::needed) together, that is the cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockRefused {
+  needed: usize,
+  allowed: Option<u64>,
+}
+
+impl LockRefused {
+  /// A lock of `needed` bytes, refused under the limit `allowed`.
+  #[allow(dead_code, reason = "only a pool that maps its arenas can lock them")]
+  #[inline]
+  pub(crate) const fn new(needed: usize, allowed: Option<u64>) -> Self {
+    Self { needed, allowed }
+  }
+
+  /// The bytes that locking every arena of the pool takes.
+  #[inline]
+  pub const fn needed(&self) -> usize {
+    self.needed
+  }
+
+  /// The limit on what this process may lock, in bytes, or `None` for no
+  /// limit: `RLIMIT_MEMLOCK`, as it was when the lock was refused. All the
+  /// memory that the process has locked counts against it, not this pool's
+  /// alone.
+  #[inline]
+  pub const fn allowed(&self) -> Option<u64> {
+    self.allowed
+  }
+}
+
+impl fmt::Display for LockRefused {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "locking the arenas needs {} bytes, and RLIMIT_MEMLOCK allows this process ",
+      self.needed
+    )?;
+    match self.allowed {
+      Some(allowed) => write!(f, "{allowed} bytes in all"),
+      None => f.write_str("any amount"),
+    }
   }
 }
 

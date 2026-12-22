@@ -3,6 +3,7 @@ use std::{format, rc::Rc, vec, vec::Vec};
 use super::{ClassStats, LocalSlabPool};
 use crate::{
   CheckoutError, ClassSpec, HeapFallback, Oversize, PoolConfig, SizeClass, SlabLease, SlotId,
+  Trimmed, slab::memory::TRIMS,
 };
 
 /// A pool of `classes`, with `fallback`.
@@ -127,6 +128,113 @@ fn fallback_table_oversize_and_exhausted() {
   assert!(big.is_heap());
   assert_eq!(pool.oversize_fallbacks(), 1);
   drop(first);
+}
+
+/// A slot or nothing, under every fallback, and no fallback is counted.
+#[test]
+fn checkout_slot_never_leaves_the_class() {
+  for fallback in [
+    HeapFallback::Never,
+    HeapFallback::Oversize,
+    HeapFallback::OversizeAndExhausted,
+  ] {
+    let pool = p(
+      &[ClassSpec::new(4096, 1), ClassSpec::new(8192, 1)],
+      fallback,
+    );
+    let first = pool.checkout_slot(c(0)).unwrap();
+    assert_eq!(first.slot(), Some((c(0), SlotId::new(0))));
+    assert_eq!((first.capacity(), first.len()), (4096, 0));
+    // The class is empty now. The larger class does not help out.
+    assert!(pool.checkout_slot(c(0)).is_none());
+    assert!(pool.checkout_slot(c(7)).is_none());
+    assert_eq!(pool.stats(c(0)).unwrap().fallbacks(), 0);
+    assert_eq!(pool.stats(c(1)).unwrap().free(), 1);
+    assert_eq!(pool.oversize_fallbacks(), 0);
+    drop(first);
+    // The refusal was due: with the slot back, the class serves it again.
+    assert!(pool.checkout_slot(c(0)).is_some());
+  }
+}
+
+/// Checkouts, returns and trims in a random order, on hosts with pages of 4,
+/// 16 and 64 KiB: after each step, every lease has every byte it wrote. Where
+/// the arenas are mapped, the host's own page counts.
+#[test]
+fn trims_between_checkouts_and_returns_touch_no_lease() {
+  let classes = [
+    ClassSpec::new(4096, 20),
+    ClassSpec::new(12 << 10, 8),
+    ClassSpec::new(20 << 10, 7),
+  ];
+  let steps = if cfg!(miri) { 80 } else { 800 };
+  for page in [4 << 10, 16 << 10, 64 << 10] {
+    let config = PoolConfig::new()
+      .with_classes(&classes)
+      .resolve_with_page(page)
+      .unwrap();
+    let pool = LocalSlabPool::from_resolved(&config).unwrap();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: usize| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      (state >> 8) as usize % n
+    };
+    let mut live: Vec<(SlabLease, u8)> = Vec::new();
+    let mut gone = 0;
+    for step in 0..steps {
+      // The pool fills for 40 steps, then drains for 40.
+      let fills = step / 40 % 2 == 0;
+      let turn = below(4);
+      if turn == 3 {
+        gone += pool.trim(below(4) as u16).bytes();
+      } else if (turn < 2) == fills {
+        if let Some(mut lease) = pool.checkout_slot(c(below(3))) {
+          let byte = (step % 255) as u8 + 1;
+          let full = vec![byte; lease.capacity()];
+          lease.extend_from_slice(&full).unwrap();
+          live.push((lease, byte));
+        }
+      } else if !live.is_empty() {
+        drop(live.swap_remove(below(live.len())));
+      }
+      for (lease, byte) in &live {
+        let kept = lease
+          .data()
+          .chunks(4096)
+          .all(|block| block == [*byte; 4096]);
+        assert!(kept, "page {page}, step {step}: {lease:?}");
+      }
+    }
+    assert_eq!(
+      gone > 0,
+      TRIMS,
+      "page {page}: the trims had something to take"
+    );
+  }
+}
+
+/// A trim changes neither what is free nor which slots there are.
+#[test]
+fn a_trim_leaves_every_slot_usable() {
+  let pool = p(&[ClassSpec::new(4096, 3)], HeapFallback::Never);
+  let held: Vec<SlabLease> = (0..3).map(|_| pool.checkout(0).unwrap()).collect();
+  assert_eq!(pool.trim(0), Trimmed::default(), "no slot is free");
+  drop(held);
+  pool.trim(1);
+  assert_eq!(pool.stats(c(0)).unwrap().free(), 3);
+  let mut held: Vec<SlabLease> = (0..3).map(|_| pool.checkout(0).unwrap()).collect();
+  let mut ids: Vec<u16> = held
+    .iter()
+    .map(|lease| lease.slot().unwrap().1.get())
+    .collect();
+  ids.sort_unstable();
+  assert_eq!(ids, [0, 1, 2]);
+  for lease in &mut held {
+    lease.extend_from_slice(b"again").unwrap();
+    assert_eq!(lease.data(), b"again");
+  }
 }
 
 #[test]
@@ -341,7 +449,7 @@ fn pool_debug_prints_its_settings() {
     format!(
       "LocalSlabPool {{ classes: [ClassSpec {{ size: 4096, slots: 2, at_least: false }}], \
        slot_align: 4096, arena_align: {}, zeroize_on_return: false, heap_fallback: Never, \
-       max_heap_len: 16777216 }}",
+       max_heap_len: 16777216, lock: false }}",
       pool.arena_align()
     )
   );

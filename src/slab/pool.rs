@@ -19,7 +19,10 @@
 use core::fmt;
 use std::rc::Rc;
 
-use super::lease::{HeapParts, PoolInner, SlabLease, heap_parts};
+use super::{
+  lease::{HeapParts, PoolInner, SlabLease, heap_parts},
+  pages::Trimmed,
+};
 use crate::{
   BuildError, CheckoutError, ClassSpec, HeapFallback, Oversize, PoolConfig, ResolvedConfig,
   SizeClass,
@@ -32,6 +35,11 @@ use crate::{
 /// `Send` nor `Sync`, for a thread-per-core runtime. A lease keeps the pool's
 /// arenas alive, so the arenas are freed when the last handle and the last
 /// lease are gone.
+///
+/// With `std` on Linux the pool maps each arena itself, as private anonymous
+/// memory, with a page without access behind it: an access that runs past the
+/// last slot into that page ends the process. Everywhere else the arenas come
+/// from the global allocator.
 #[derive(Clone)]
 pub struct LocalSlabPool(Rc<PoolInner>);
 
@@ -49,19 +57,22 @@ impl LocalSlabPool {
   ///
   /// # Errors
   ///
-  /// What [`PoolConfig::resolve`] refuses, and [`BuildError::Alloc`] when the
-  /// allocator refuses an arena or its free stack.
+  /// What [`PoolConfig::resolve`] refuses, and what
+  /// [`from_resolved`](Self::from_resolved) does.
   #[inline]
   pub fn new(config: PoolConfig) -> Result<Self, BuildError> {
     Self::from_resolved(&config.resolve()?)
   }
 
-  /// Allocates the arenas of a resolved configuration.
+  /// Allocates the arenas of a resolved configuration, then locks them into
+  /// memory and faults in their pages, if it asks for that.
   ///
   /// # Errors
   ///
-  /// [`BuildError::Alloc`] when the allocator refuses an arena or its free
-  /// stack.
+  /// [`BuildError::Alloc`] when the system or the allocator refuses an arena or
+  /// its free stack. With [`PoolConfig::with_lock`], [`BuildError::Lock`] when
+  /// this process may not lock that much memory, and
+  /// [`BuildError::LockUnsupported`] where arenas cannot be locked.
   #[inline]
   pub fn from_resolved(config: &ResolvedConfig) -> Result<Self, BuildError> {
     Ok(Self(Rc::new(PoolInner::new(config)?)))
@@ -93,6 +104,42 @@ impl LocalSlabPool {
   #[inline]
   pub fn checkout_class(&self, class: SizeClass) -> Result<SlabLease, CheckoutError> {
     checkout_class_from(&self.0, class)
+  }
+
+  /// A lease of a slot of `class`, or `None` when none is free, or when the
+  /// pool has no class `class`.
+  ///
+  /// It is never a heap lease, whatever the pool's [`HeapFallback`] says, and
+  /// a `None` counts as no fallback in [`ClassStats`].
+  #[inline]
+  pub fn checkout_slot(&self, class: SizeClass) -> Option<SlabLease> {
+    SlabLease::checkout_slot(&self.0, class)
+  }
+
+  /// Gives the memory of free slots back to the system, as after a burst, and
+  /// keeps the memory of `keep` free slots of each class: of those returned
+  /// last, which the pool hands out first.
+  ///
+  /// The slots stay free and can be checked out as before. A slot whose memory
+  /// went back takes new memory when it is next written, one page fault for
+  /// each page.
+  ///
+  /// The system takes whole pages. So a page goes back only when every slot
+  /// that touches it is free and not one of the `keep`, which matters where a
+  /// page is larger than a slot. A page that the system refuses is not counted
+  /// in what this returns.
+  ///
+  /// It allocates nothing, and makes one system call for each run of
+  /// neighbouring free slots: many of them, if the free slots are scattered.
+  /// Call it when there is time.
+  ///
+  /// Only arenas that the pool maps itself, with `std` on Linux, can give
+  /// memory back, and arenas that are
+  /// [locked into memory](PoolConfig::with_lock) do not. Otherwise this does
+  /// nothing, and returns zeroes.
+  #[inline]
+  pub fn trim(&self, keep: u16) -> Trimmed {
+    self.0.trim(keep)
   }
 
   /// The smallest class whose slot holds `min_len` bytes, or `None` when no
@@ -148,6 +195,7 @@ impl fmt::Debug for LocalSlabPool {
       .field("zeroize_on_return", &self.0.zeroize_on_return())
       .field("heap_fallback", &self.0.fallback())
       .field("max_heap_len", &self.0.max_heap_len())
+      .field("lock", &self.0.locked())
       .finish()
   }
 }
@@ -245,14 +293,32 @@ fn oversize(inner: &Rc<PoolInner>, min_len: usize) -> Result<HeapParts, Checkout
   }
 }
 
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+impl ResolvedConfig {
+  /// The memory that a pool of this configuration takes, in bytes: its arenas,
+  /// in whole pages, their free stacks, and the block that its handles and
+  /// leases share. A pool takes all of it when it is built, and no more later,
+  /// but for the heap leases that its [`HeapFallback`] allows.
+  ///
+  /// So a program can add up what its pools need, and refuse to start when that
+  /// is too much.
+  ///
+  /// It leaves out the page without access behind each mapped arena, which
+  /// takes addresses and no memory, and what an allocator adds to a block. It
+  /// saturates at `usize::MAX`, which no pool that can be built comes near.
+  #[inline]
+  pub fn footprint(&self) -> usize {
+    PoolInner::footprint(self)
+  }
+}
+
 /// Builds the arenas of `config` and drops them, without the `Rc` that a
 /// `LocalSlabPool` holds them in, and returns the class count. It is the
 /// construction path that the no-panic shims link; it is not part of the API.
 ///
 /// # Errors
 ///
-/// [`BuildError::Alloc`] when the allocator refuses an arena or its free
-/// stack.
+/// What [`LocalSlabPool::from_resolved`] refuses.
 #[doc(hidden)]
 #[inline]
 pub fn __build_arenas_and_drop(config: &ResolvedConfig) -> Result<usize, BuildError> {

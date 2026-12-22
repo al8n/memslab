@@ -1,21 +1,23 @@
-//! The slab arenas (design §3.3): [`Arena`], one allocation of fixed-size
-//! slots with a stack of its free slot ids; [`Arenas`], one arena per size
-//! class; and [`Slot`], the affine token for one slot that is out.
+//! The slab arenas (design §3.3): [`Arena`], fixed-size slots in one
+//! allocation with a stack of its free slot ids; [`Arenas`], one arena per
+//! size class; and [`Slot`], the affine token for one slot that is out.
 //!
 //! # The capsule
 //!
 //! This module is a capsule (design §4). Each of its `unsafe` operations sits
 //! in a block of its own:
-//! - U1: `alloc(layout)` for an arena, in `Arena::new`;
-//! - U2: `dealloc(base, layout)`, in `Arena`'s `Drop`;
+//! - U2: the release of an arena's memory, in `Arena`'s `Drop`;
 //! - U3: `base.add(off)`, a slot's start, in `Arena::pop`;
 //! - U3a: the slot-sized reborrow, `from_raw_parts_mut::<MaybeUninit<u8>>`
 //!   over the slot, in `Arena::pop` (§3.2);
+//! - U16: the discard of a run of free slots' pages, in `Arena::trim`;
+//! - U18: the byte that is written into each page of a new arena, in
+//!   `Arena::prefault`, and the pointer to it;
 //! - U12, under `--cfg memslab_asan_poison` only: the calls into `sanitize.rs`
-//!   that poison the whole arena when it is built and each slot when it is
-//!   pushed, and unpoison a slot when it is popped.
+//!   that poison a slot when it is pushed, and unpoison it when it is popped.
 //!
 //! Every field that these proofs read is private to this module (§4, rule 1).
+//! The memory itself is a `Memory`, whose promises `slab.rs` states.
 //!
 //! # I3, the partition
 //!
@@ -29,6 +31,11 @@
 //! | `Arenas::new`, through `Arena::new` | `[slots - 1, ..., 1, 0]`, and `top = slots` | Every id is free, and no `Slot` exists. |
 //! | `pop` | `top - 1` | The id leaves the stack as its one `Slot` is made. |
 //! | `push` | `free[top] = id`, then `top + 1` | The `Slot` is consumed as its id returns, and only if it matches this arena and the stack has room. |
+//! | `trim`, through `sort_descending` | a permutation of `free[..top - keep]` | It only swaps two free ids, so the same ids are free, each once. |
+//!
+//! `trim` sorts the ids it goes through as `Arena::new` lays them out, largest
+//! at the bottom. So the ids that were never popped stay below all others, in
+//! order, and the slots ever touched stay a prefix (§3.1).
 //!
 //! **I4, the stack's length.** `free.len() == slots`: `Arena::new` pushes
 //! exactly `slots` ids, and nothing else changes the length, since the stack
@@ -45,10 +52,11 @@
 //!   `slot_size()`, inside one live allocation;
 //! - nothing else refers to those bytes while the `Slot` exists: the id was
 //!   free (I3), and no other `Slot` names it;
-//! - this module neither reads nor writes slot memory through `base` while a
-//!   `Slot` is out. Under Stacked Borrows a write through the arena-wide
+//! - this module neither reads nor writes the memory of a slot that is out
+//!   through `base`. Under Stacked Borrows a write through the arena-wide
 //!   pointer would pop the lease's tag, and under Tree Borrows a read would
-//!   freeze it.
+//!   freeze it. `trim` writes through it, and `prefault` does, each to slots
+//!   that are home.
 //!
 //! The arena stays allocated while one of its `Slot`s is out: `Drop` frees it
 //! only when every id is home, and leaks it otherwise (§3.3).
@@ -69,6 +77,9 @@
 //!   an id exists, and I3's gates, the pool model, the `lease_ops` fuzz target
 //!   and the alias canary, catch the rest.
 //! - A `Slot` dropped without a push is a leaked id, which is safe.
+//! - `trim` discards only bytes of slots whose ids it finds on the free stack.
+//!   It runs no code of a caller, and pops nothing, so they are free until it
+//!   returns.
 //! - Dropping an `Arenas` while one of its `Slot`s is held leaks that arena
 //!   (§3.3), so the held `Slot` can never match a later arena.
 //! - `Slot::ptr` returns a raw pointer. Using it needs `unsafe`, in a capsule,
@@ -81,22 +92,24 @@
 //! so the next pop leases the same slot again.
 
 use core::{alloc::Layout, cell::Cell, mem::MaybeUninit, ptr::NonNull, slice};
-use std::{
-  alloc::{alloc, dealloc},
-  vec::Vec,
-};
+use std::vec::Vec;
 
+use super::{
+  memory::{self, Memory},
+  pages::{Trimmed, sort_descending, split_run},
+};
 use crate::{BuildError, ClassFault, ClassSpec, MAX_CLASSES, ResolvedConfig, SizeClass, SlotId};
+
+/// The smallest page a host has, in bytes.
+const SMALLEST_PAGE: usize = 4096;
 
 /// One size class's arena: `slots` slots of `slot_size` bytes in one
 /// allocation, and the stack of its free slot ids.
 pub(crate) struct Arena {
-  /// The allocation's start, from `alloc` (U1), freed in `Drop` (U2). It is
-  /// held raw, never as a `Box` or a `Vec`, whose moves would assert
-  /// uniqueness over every slot (§3.1).
-  base: NonNull<u8>,
-  /// The allocation's layout, which `Drop` frees with.
-  layout: Layout,
+  /// The slots' memory, released in `Drop` (U2). It is declared before `free`:
+  /// an `Option<Arena>` then keeps its `None` in the alignment that `Memory`
+  /// holds, where it is a zero, which one instruction compares.
+  memory: Memory,
   /// Each slot's size, in bytes: above zero.
   slot_size: u32,
   /// The number of slots: above zero.
@@ -106,6 +119,20 @@ pub(crate) struct Arena {
   free: Vec<Cell<u16>>,
   /// How many ids are free.
   top: Cell<u16>,
+}
+
+// 24 (the memory) + 24 (the stack) + 4 + 2 + 2 = 56, with no padding. A lookup
+// by class multiplies by this size, on every checkout and return.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Arena>() == 56 && size_of::<Option<Arena>>() == 56);
+
+/// What a pool asks of its arenas' pages, beyond the memory itself.
+#[derive(Clone, Copy, Default)]
+struct Residency {
+  /// The bytes that the whole pool locks into memory, if it does.
+  lock: Option<usize>,
+  /// Whether every page is faulted in while the arena is built.
+  prefault: bool,
 }
 
 /// One slot that is out of its arena: an affine token, with no `Clone` and
@@ -133,19 +160,22 @@ pub(crate) struct Arenas {
 
 impl Arena {
   /// An arena of `slots` slots of `slot_size` bytes, at `arena_align`. It
-  /// proves U1 and U3 itself (§3.3): it refuses a zero slot size and a zero
-  /// slot count, and builds its `Layout` from its own arguments with checked
+  /// proves U3 itself (§3.3): it refuses a zero slot size and a zero slot
+  /// count, and builds its `Layout` from its own arguments with checked
   /// arithmetic, relying on nothing that `resolve` checked. `position` is the
   /// class's place in its configuration, which its errors carry.
   ///
-  /// The free stack is allocated before the arena, so an arena that cannot be
-  /// allocated frees the stack by the stack's own drop.
+  /// The free stack is allocated before the memory, so memory that cannot be
+  /// had frees the stack by the stack's own drop. What `residency` asks for
+  /// comes after both, on an arena that is whole, so a refusal there drops the
+  /// arena, which releases it.
   #[inline]
   fn new(
     slot_size: u32,
     slots: u16,
     arena_align: usize,
     position: usize,
+    residency: Residency,
   ) -> Result<Arena, BuildError> {
     let fault = ClassFault::new(position, slot_size, slots);
     if slot_size == 0 {
@@ -171,26 +201,49 @@ impl Arena {
       }
       free.push(Cell::new(id));
     }
-    // SAFETY: U1. `layout`'s size is at least `slot_size * slots`, and both
-    // are above zero, checked above, so it is above zero.
-    let ptr = unsafe { alloc(layout) };
-    let Some(base) = NonNull::new(ptr) else {
+    let Some(memory) = Memory::new(layout) else {
       return Err(BuildError::Alloc(fault));
     };
-    #[cfg(memslab_asan_poison)]
-    {
-      // SAFETY: U12. `[base, base + layout.size())` is the allocation just
-      // made, which is live.
-      unsafe { crate::sanitize::poison(base, layout.size()) };
-    }
-    Ok(Arena {
-      base,
-      layout,
+    let arena = Arena {
+      memory,
       slot_size,
       slots,
       free,
       top: Cell::new(slots),
-    })
+    };
+    if let Some(needed) = residency.lock {
+      arena.memory.lock(needed, fault)?;
+    }
+    if residency.prefault {
+      // SAFETY: U18. The arena was made above, and has handed out no `Slot`.
+      unsafe { arena.prefault() };
+    }
+    // Last, since a tool would report `prefault`'s writes to a marked arena,
+    // and take the bytes it wrote for initialized.
+    arena.memory.mark_new();
+    Ok(arena)
+  }
+
+  /// Writes a byte into every page of the arena, whatever the host's page, so
+  /// that no page fault is left for later, and each page is taken from the
+  /// memory node of the core that runs this.
+  ///
+  /// # Safety
+  ///
+  /// No `Slot` of the arena is out.
+  #[inline]
+  unsafe fn prefault(&self) {
+    let mut offset = 0_usize;
+    while offset < self.memory.len() {
+      // SAFETY: U18. `offset < len()`, so the byte lies inside the arena's
+      // memory.
+      let byte = unsafe { self.memory.base().add(offset) };
+      // SAFETY: U18. The byte is the arena's own, live and writable, and no
+      // `Slot` is out, so nothing refers to it. The write is volatile because
+      // it is wanted for the page fault, not for the zero.
+      unsafe { byte.write_volatile(0) };
+      offset = offset.saturating_add(SMALLEST_PAGE);
+    }
   }
 
   /// Takes the top free id off the stack, and returns the one `Slot` for it,
@@ -210,13 +263,14 @@ impl Arena {
     let off = usize::try_from(off).ok()?;
     let len = usize::try_from(self.slot_size).ok()?;
     // SAFETY: U3. `id < slots`, checked above, so
-    // `off + slot_size <= slots * slot_size`, which is at most `layout`'s
-    // size, and `Layout` checked that size against `isize::MAX` in `new`. So
-    // `base + off` lies inside the arena's allocation.
-    let start = unsafe { self.base.add(off) };
+    // `off + slot_size <= slots * slot_size`, which is at most the size of the
+    // `Layout` that `new` asked `Memory` for, and `Layout` checked that size
+    // against `isize::MAX`. `Memory` has at least that many bytes (M2). So
+    // `base + off` lies inside the arena's memory.
+    let start = unsafe { self.memory.base().add(off) };
     // SAFETY: U3a. `[start, start + len)` is slot `id`, which lies inside the
-    // arena by U3's bound, and the arena is live: it is freed only in `Drop`.
-    // The id was on the free stack, so by I3 no `Slot` names it, and no
+    // arena by U3's bound, and the arena is live (M1): it is released only in
+    // `Drop`. The id was on the free stack, so by I3 no `Slot` names it, and no
     // reference to its bytes is live: this module never refers to slot memory
     // through `base`. `MaybeUninit<u8>` needs no initialized byte.
     let bytes = unsafe { slice::from_raw_parts_mut(start.as_ptr().cast::<MaybeUninit<u8>>(), len) };
@@ -269,6 +323,45 @@ impl Arena {
     self.top.set(new_top);
   }
 
+  /// Gives the memory of free slots back to the system: of all but the `keep`
+  /// that came back last, which are the next to be popped. It returns what
+  /// went.
+  ///
+  /// Of the slots it goes through, it gives back the pages that lie wholly
+  /// inside a run of neighbours. A page that the system refuses is not
+  /// counted.
+  #[inline]
+  pub(crate) fn trim(&self, keep: u16) -> Trimmed {
+    let mut trimmed = Trimmed::default();
+    if !memory::TRIMS {
+      return trimmed;
+    }
+    // The stack's bottom is what came back first, or never went out.
+    let cold = self.top.get().saturating_sub(keep);
+    let Some(mut chosen) = self.free.get(..usize::from(cold)) else {
+      return trimmed;
+    };
+    sort_descending(chosen);
+    while let Some((run, rest)) = split_run(chosen) {
+      chosen = rest;
+      let Some(pages) = run.whole_pages(self.slot_size, self.memory.page()) else {
+        continue;
+      };
+      // SAFETY: U16. Every byte of `pages` belongs to a slot of `run`:
+      // `whole_pages` rounds inward. `split_run` read each id of `run` from
+      // `chosen`, which is a part of the free stack, and the ids are there
+      // still: the sort swapped them among themselves, and nothing was popped
+      // since. So by I3 no `Slot` names one of these slots, and nothing refers
+      // to their bytes. Nothing relies on what they hold either: a lease
+      // starts with an empty window.
+      let gone = unsafe { self.memory.discard(pages.clone()) };
+      if gone {
+        trimmed.add_pages(&pages, self.slot_size);
+      }
+    }
+    trimmed
+  }
+
   /// Each slot's size, in bytes.
   #[inline]
   pub(crate) fn slot_size(&self) -> u32 {
@@ -305,15 +398,15 @@ impl Arena {
       return false;
     }
     // A `u16` times a `u32` fits a `u64`. After the id bound above, `off` is
-    // below `layout.size()`, which is a `usize`, so the conversion cannot
+    // below `memory.len()`, which is a `usize`, so the conversion cannot
     // refuse on any target.
     let off = u64::from(id)
       .checked_mul(u64::from(self.slot_size))
       .and_then(|off| usize::try_from(off).ok());
-    // `id < slots`, so `off < slots * slot_size <= layout.size()`. The arena
-    // is one allocation (U1), and an allocation ends at or below `usize::MAX`
+    // `id < slots`, so `off < slots * slot_size <= memory.len()`. The arena is
+    // one allocation (M1), and an allocation ends at or below `usize::MAX`
     // (`core::ptr`'s allocation rules), so the sum does not wrap.
-    off.map(|off| self.base.addr().get().wrapping_add(off)) == Some(ptr)
+    off.map(|off| self.memory.base().addr().get().wrapping_add(off)) == Some(ptr)
   }
 }
 
@@ -325,10 +418,10 @@ impl Drop for Arena {
     if !self.is_full() {
       return;
     }
-    // SAFETY: U2. `base` came from `alloc(layout)` with this `layout` (U1),
-    // and only this `Drop` frees it, once. Every id is on the stack, so by I3
-    // no `Slot` of this arena exists, and no window into it remains.
-    unsafe { dealloc(self.base.as_ptr(), self.layout) };
+    // SAFETY: U2. Only this `Drop` releases the memory, once. Every id is on
+    // the stack, so by I3 no `Slot` of this arena exists, and no window into it
+    // remains.
+    unsafe { self.memory.release() };
   }
 }
 
@@ -365,14 +458,47 @@ impl Arenas {
       count: 0,
       arena_align,
     };
+    let residency = Residency {
+      lock: config.lock().then(|| arena_bytes(config)),
+      prefault: config.prefault(),
+    };
     let places = arenas.classes.iter_mut().zip(arenas.specs.iter_mut());
     for (position, (spec, (class, built))) in config.classes().iter().zip(places).enumerate() {
-      let arena = Arena::new(spec.slot_size(), spec.slots(), arena_align, position)?;
+      let arena = Arena::new(
+        spec.slot_size(),
+        spec.slots(),
+        arena_align,
+        position,
+        residency,
+      )?;
       *built = ClassSpec::new(arena.slot_size(), arena.slots());
       *class = Some(arena);
       arenas.count = arenas.count.saturating_add(1);
     }
     Ok(arenas)
+  }
+
+  /// The bytes that the arenas of `config` and their free stacks take. It
+  /// saturates.
+  #[inline]
+  pub(crate) fn footprint(config: &ResolvedConfig) -> usize {
+    config
+      .classes()
+      .iter()
+      .fold(arena_bytes(config), |sum, spec| {
+        let stack = usize::from(spec.slots()).saturating_mul(size_of::<Cell<u16>>());
+        sum.saturating_add(stack)
+      })
+  }
+
+  /// `trim`, on every arena.
+  #[inline]
+  pub(crate) fn trim(&self, keep: u16) -> Trimmed {
+    let mut trimmed = Trimmed::default();
+    for arena in self.classes.iter().flatten() {
+      trimmed.merge(arena.trim(keep));
+    }
+    trimmed
   }
 
   /// The arena of `class`, or `None` if this pool has no such class.
@@ -406,6 +532,16 @@ impl Arenas {
   pub(crate) fn arena_align(&self) -> usize {
     self.arena_align
   }
+}
+
+/// The bytes that the arenas of `config` take, without their guard pages: what
+/// `with_lock` locks. It saturates, which only a 32-bit `usize` can reach.
+#[inline]
+fn arena_bytes(config: &ResolvedConfig) -> usize {
+  config.classes().iter().fold(0_usize, |sum, spec| {
+    let arena = arena_layout(spec.slot_size(), spec.slots(), config.arena_align());
+    sum.saturating_add(arena.map_or(usize::MAX, |layout| layout.size()))
+  })
 }
 
 /// The arena's layout (§3.1): `slot_size * slots` bytes, rounded up to

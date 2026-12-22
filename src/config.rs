@@ -189,7 +189,7 @@ const DEFAULT_CLASSES: [ClassSpec; 4] = [
 const NO_CLASS: ClassSpec = ClassSpec::new(0, 0);
 
 /// A pool's configuration: its size classes, slot alignment, wipe, heap
-/// fallback and heap limit.
+/// fallback and heap limit, and how its arenas are held in memory.
 ///
 /// It is plain data, built by `const` builders, and checked by
 /// [`resolve`](Self::resolve).
@@ -206,12 +206,15 @@ pub struct PoolConfig {
   zeroize: bool,
   fallback: HeapFallback,
   max_heap_len: u32,
+  prefault: bool,
+  lock: bool,
 }
 
 impl PoolConfig {
   /// The default configuration: the default classes, a slot alignment of
   /// [`DEFAULT_SLOT_ALIGN`], no wipe, [`HeapFallback::OversizeAndExhausted`],
-  /// and a heap limit of [`DEFAULT_MAX_HEAP_LEN`].
+  /// a heap limit of [`DEFAULT_MAX_HEAP_LEN`], and arenas that are neither
+  /// faulted in nor locked when they are built.
   #[inline]
   pub const fn new() -> Self {
     Self {
@@ -222,6 +225,8 @@ impl PoolConfig {
       zeroize: false,
       fallback: HeapFallback::OversizeAndExhausted,
       max_heap_len: DEFAULT_MAX_HEAP_LEN,
+      prefault: false,
+      lock: false,
     }
   }
 
@@ -294,6 +299,44 @@ impl PoolConfig {
     }
   }
 
+  /// Whether the pool touches every page of its arenas while it is built.
+  ///
+  /// Then the first use of a slot finds its memory in place, and waits for no
+  /// page fault. On a machine with several memory nodes the pages come from the
+  /// node of the core that builds the pool, so pin the thread first. The system
+  /// can still swap the pages out, unless they are locked
+  /// ([`with_lock`](Self::with_lock)), and a trim gives them back.
+  #[inline]
+  #[must_use]
+  pub const fn with_prefault(self, on: bool) -> Self {
+    Self {
+      prefault: on,
+      ..self
+    }
+  }
+
+  /// Whether the pool locks its arenas into memory, so that their pages are
+  /// never swapped out. Locking also faults in every page, as
+  /// [`with_prefault`](Self::with_prefault) does.
+  ///
+  /// It needs arenas that the pool maps itself, as it does with `std` on Linux.
+  /// Elsewhere the pool is refused when it is built, as
+  /// [`BuildError::LockUnsupported`].
+  ///
+  /// The kernel holds all the memory that a process has locked against one
+  /// limit, `RLIMIT_MEMLOCK`, by default 8 MiB. A pool that would go past it is
+  /// refused as [`BuildError::Lock`], which says how much the pool needs and how
+  /// much is allowed. An arena counts for as long as it is mapped, which is for
+  /// good if one of its leases was forgotten.
+  ///
+  /// A locked pool is never trimmed. A heap lease, which the pool's
+  /// [`HeapFallback`] hands out, is not locked.
+  #[inline]
+  #[must_use]
+  pub const fn with_lock(self, on: bool) -> Self {
+    Self { lock: on, ..self }
+  }
+
   /// The explicit size classes, or `None` for the default set.
   #[inline]
   pub fn classes(&self) -> Option<&[ClassSpec]> {
@@ -329,13 +372,25 @@ impl PoolConfig {
     self.max_heap_len
   }
 
+  /// Whether the pool touches every page of its arenas while it is built.
+  #[inline]
+  pub const fn prefault(&self) -> bool {
+    self.prefault
+  }
+
+  /// Whether the pool locks its arenas into memory.
+  #[inline]
+  pub const fn lock(&self) -> bool {
+    self.lock
+  }
+
   /// Checks the configuration, and resolves every class to an exact slot
   /// size.
   ///
-  /// It makes every check but the allocation of the arenas, and runs on any
-  /// thread. The arena alignment is the larger of the host's page size and
-  /// the slot alignment. The page size sets nothing else, so a configuration
-  /// resolves to the same classes on every host.
+  /// It makes every check but the allocation of the arenas and their lock, and
+  /// runs on any thread. The arena alignment is the larger of the host's page
+  /// size and the slot alignment. The page size sets nothing else, so a
+  /// configuration resolves to the same classes on every host.
   ///
   /// # Errors
   ///
@@ -426,6 +481,8 @@ impl PoolConfig {
       zeroize: self.zeroize,
       fallback: self.fallback,
       max_heap_len: self.max_heap_len,
+      prefault: self.prefault,
+      lock: self.lock,
     })
   }
 }
@@ -452,6 +509,8 @@ pub struct ResolvedConfig {
   zeroize: bool,
   fallback: HeapFallback,
   max_heap_len: u32,
+  prefault: bool,
+  lock: bool,
 }
 
 impl ResolvedConfig {
@@ -491,6 +550,18 @@ impl ResolvedConfig {
   #[inline]
   pub const fn max_heap_len(&self) -> u32 {
     self.max_heap_len
+  }
+
+  /// Whether the pool touches every page of its arenas while it is built.
+  #[inline]
+  pub const fn prefault(&self) -> bool {
+    self.prefault
+  }
+
+  /// Whether the pool locks its arenas into memory.
+  #[inline]
+  pub const fn lock(&self) -> bool {
+    self.lock
   }
 }
 

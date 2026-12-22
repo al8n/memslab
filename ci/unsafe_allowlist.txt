@@ -14,9 +14,19 @@ traits
 # `commit` implementations (U11).
 heap
 
-# The slab arenas: the arena's `alloc` and `dealloc` (U1, U2), a slot's start
-# (U3), the slot-sized reborrow (U3a), and the poison calls behind
+# The arenas' memory with `std` on Linux: the mapping, its unmapping and its
+# protection (U13, U14, U15), the pages given back (U16), the lock (U17), a
+# pointer into the mapping (U13a), and the marks for a memory tool (U12, U19).
+slab::mapped
+
+# The arenas' memory everywhere else: `alloc` and `dealloc` (U1, U2), the
+# stand-in for U16 in the unit tests and under miri, and the poison calls behind
 # `memslab_asan_poison` (U12).
+slab::allocated
+
+# The slab arenas: the release of an arena's memory (U2), a slot's start (U3),
+# the slot-sized reborrow (U3a), the discard of free slots' pages (U16), the
+# prefault (U18), and the poison calls behind `memslab_asan_poison` (U12).
 slab::arena
 
 # The slab lease's window: the slot or heap buffer it owns (U0), the window's
@@ -24,6 +34,7 @@ slab::arena
 # (U9), and the `commit` implementations (U11).
 slab::lease
 
-# The AddressSanitizer poison calls (U12), compiled only under
-# `--cfg memslab_asan_poison`.
+# What the pool tells a memory tool, compiled only under the cfgs of CI's tool
+# runs: the AddressSanitizer poison calls (U12), and the calls to
+# MemorySanitizer and the request to Valgrind's memcheck (U19).
 sanitize
