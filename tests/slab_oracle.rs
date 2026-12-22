@@ -1,6 +1,8 @@
 //! The slab pool's allocation oracle: what `LocalSlabPool` and `SlabLease`
 //! ask of the allocator, what a wiping heap-backed lease leaves in the block
-//! it frees, and how each refuses an allocation that fails.
+//! it frees, and how each refuses an allocation that fails. An arena that the
+//! pool maps itself is no business of the allocator: `ARENA` says how many
+//! blocks an arena is.
 //!
 //! The counting allocator in `support/counting.rs` is this binary's global
 //! allocator. Its counters and hooks are per thread, and every test runs on a
@@ -21,6 +23,19 @@ static A: Counting = Counting;
 
 /// The committed bytes whose fate the probe reads.
 const SECRET: &[u8; 12] = b"SECRETSECRET";
+
+/// The blocks that an arena's memory takes from the allocator: none where the
+/// pool maps it.
+const ARENA: u64 = if cfg!(all(
+  feature = "std",
+  target_os = "linux",
+  not(miri),
+  not(memslab_heap_arenas)
+)) {
+  0
+} else {
+  1
+};
 
 fn c(allocs: u64, deallocs: u64, reallocs: u64) -> Counts {
   Counts {
@@ -100,14 +115,14 @@ fn probed() -> [u8; 12] {
 }
 
 #[test]
-fn pool_build_allocates_two_blocks_per_class_and_the_rc() {
+fn pool_build_allocates_a_stack_and_an_arena_per_class_and_the_rc() {
   let one = resolved(&[ClassSpec::new(4096, 2)]);
   let (pool, counts) = measure(|| LocalSlabPool::from_resolved(&one));
-  assert_eq!(counts, c(3, 0, 0));
+  assert_eq!(counts, c(2 + ARENA, 0, 0));
   drop(pool);
   let two = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(8192, 1)]);
   let (pool, counts) = measure(|| LocalSlabPool::from_resolved(&two));
-  assert_eq!(counts, c(5, 0, 0));
+  assert_eq!(counts, c(3 + 2 * ARENA, 0, 0));
   drop(pool);
 }
 
@@ -123,8 +138,46 @@ fn steady_state_cycles_allocate_nothing() {
     for _ in 0..100 {
       drop(pool.checkout_class(class).unwrap());
     }
+    for _ in 0..100 {
+      drop(pool.checkout_slot(class).unwrap());
+    }
   });
   assert_eq!(counts, Counts::default());
+}
+
+/// A trim sorts the free stack where it is, and a slot whose memory went back
+/// serves as before.
+#[test]
+fn a_trim_allocates_nothing() {
+  let pool = pool(&[ClassSpec::new(4096, 64)]);
+  let mut held: Vec<SlabLease> = (0..50).map(|_| pool.checkout(100).unwrap()).collect();
+  // Every other slot stays out, so there are many runs.
+  let mut index = 0_usize;
+  held.retain(|_| {
+    index += 1;
+    index.is_multiple_of(2)
+  });
+  let ((), counts) = measure(|| {
+    pool.trim(1);
+    pool.trim(0);
+    let mut lease = pool.checkout(100).unwrap();
+    lease.extend_from_slice(b"after").unwrap();
+  });
+  assert_eq!(counts, Counts::default());
+  drop(held);
+}
+
+/// `checkout_slot` on an empty class is nothing, not even a heap lease that
+/// the fallback would allow.
+#[test]
+fn an_empty_class_allocates_nothing_for_checkout_slot() {
+  let pool = pool(&[ClassSpec::new(4096, 1)]);
+  let class = pool.class_for(0).unwrap();
+  let held = pool.checkout_slot(class).unwrap();
+  let (none, counts) = measure(|| pool.checkout_slot(class));
+  assert!(none.is_none());
+  assert_eq!(counts, Counts::default());
+  drop(held);
 }
 
 #[test]
@@ -206,7 +259,7 @@ fn arenas_are_freed_exactly_when_the_last_handle_or_lease_drops() {
   assert_eq!(counts, Counts::default());
   // The last `Rc`: the arena, its free stack and the `Rc`'s block.
   let ((), counts) = measure(|| drop(lease));
-  assert_eq!(counts, c(0, 3, 0));
+  assert_eq!(counts, c(0, 2 + ARENA, 0));
 }
 
 #[test]
@@ -219,20 +272,36 @@ fn a_failed_stack_allocation_is_alloc_and_allocates_nothing() {
 }
 
 #[test]
-fn a_failed_arena_allocation_frees_what_the_build_made() {
+fn a_failed_arena_frees_what_the_build_made() {
   // The free stack is allocated, the arena is refused, and the stack's own
   // drop frees it.
-  let one = resolved(&[ClassSpec::new(4096, 2)]);
-  counting::fail_nth_alloc(1);
-  let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&one));
-  assert_eq!(alloc_fault(refused), (0, 4096, 2));
-  assert_eq!(counts, c(1, 1, 0));
+  if ARENA == 1 {
+    let one = resolved(&[ClassSpec::new(4096, 2)]);
+    counting::fail_nth_alloc(1);
+    let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&one));
+    assert_eq!(alloc_fault(refused), (0, 4096, 2));
+    assert_eq!(counts, c(1, 1, 0));
+  }
   // Class 0 builds whole; class 1's free stack is refused, and class 0's
   // arena and stack are freed.
   let two = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(8192, 1)]);
-  counting::fail_nth_alloc(2);
+  counting::fail_nth_alloc(1 + ARENA as u32);
   let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&two));
   assert_eq!(alloc_fault(refused), (1, 8192, 1));
+  assert_eq!(counts, c(1 + ARENA, 1 + ARENA, 0));
+}
+
+/// The same, where the system refuses. The second arena takes nearly 128 TiB,
+/// which is all that x86_64 Linux gives a process, the program included.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_refused_mapping_frees_what_the_build_made() {
+  if ARENA == 1 {
+    return;
+  }
+  let config = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(0xFFFF_F000, 32_768)]);
+  let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&config));
+  assert_eq!(alloc_fault(refused), (1, 0xFFFF_F000, 32_768));
   assert_eq!(counts, c(2, 2, 0));
 }
 

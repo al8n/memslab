@@ -1,8 +1,8 @@
 //! A counting global allocator, for the allocation oracle.
 //!
 //! It forwards to `System`, and counts this thread's allocations, frees and
-//! reallocations in `const`-initialized thread-locals that hold no destructor,
-//! so it never allocates in its own path. Three test hooks ride on it. Each is
+//! reallocations, and its live bytes, in `const`-initialized thread-locals that
+//! hold no destructor, so it never allocates in its own path. Three test hooks ride on it. Each is
 //! armed for the calling thread, and spent by the next call it governs:
 //!
 //! - `fail_nth_alloc(n)` lets `n` allocations or reallocations through, then
@@ -55,6 +55,7 @@ thread_local! {
   static ALLOCS: Cell<u64> = const { Cell::new(0) };
   static DEALLOCS: Cell<u64> = const { Cell::new(0) };
   static REALLOCS: Cell<u64> = const { Cell::new(0) };
+  static LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
   static FAIL_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
   static BUMP_LEFT: Cell<u32> = const { Cell::new(0) };
   static PROBE_ARMED: Cell<Option<usize>> = const { Cell::new(None) };
@@ -73,6 +74,16 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
     reallocs: after.reallocs - before.reallocs,
   };
   (result, counts)
+}
+
+/// The bytes this thread allocates while `f` runs, less those it frees, and
+/// what `f` returned.
+// Only `slab_memory` counts bytes; the other oracles share this file.
+#[allow(dead_code)]
+pub fn measure_bytes<R>(f: impl FnOnce() -> R) -> (R, i64) {
+  let before = LIVE_BYTES.with(Cell::get);
+  let result = f();
+  (result, LIVE_BYTES.with(Cell::get) - before)
 }
 
 /// Makes the next allocation or reallocation on this thread fail: it returns
@@ -121,6 +132,12 @@ fn counts() -> Counts {
 
 fn count(calls: &'static LocalKey<Cell<u64>>) {
   let _ = calls.try_with(|calls| calls.set(calls.get().wrapping_add(1)));
+}
+
+/// Counts `new` bytes that go live, and `old` that no longer are.
+fn count_bytes(new: usize, old: usize) {
+  let change = new as i64 - old as i64;
+  let _ = LIVE_BYTES.try_with(|live| live.set(live.get().wrapping_add(change)));
 }
 
 /// Whether this call is to fail, which disarms the failure.
@@ -194,6 +211,7 @@ unsafe impl GlobalAlloc for Counting {
       return ptr::null_mut();
     }
     count(&ALLOCS);
+    count_bytes(layout.size(), 0);
     if let Some(block) = bump(layout) {
       return block;
     }
@@ -206,6 +224,7 @@ unsafe impl GlobalAlloc for Counting {
       return ptr::null_mut();
     }
     count(&ALLOCS);
+    count_bytes(layout.size(), 0);
     // SAFETY: the caller's contract for `alloc_zeroed` is `System`'s.
     unsafe { System.alloc_zeroed(layout) }
   }
@@ -215,6 +234,7 @@ unsafe impl GlobalAlloc for Counting {
     // bytes.
     unsafe { probe(block, layout) };
     count(&DEALLOCS);
+    count_bytes(0, layout.size());
     if in_arena(block) {
       return;
     }
@@ -228,6 +248,7 @@ unsafe impl GlobalAlloc for Counting {
       return ptr::null_mut();
     }
     count(&REALLOCS);
+    count_bytes(new_size, layout.size());
     // SAFETY: `block` is not an arena block, so `System` made it, under
     // `layout`. The rest of the caller's contract is `System`'s.
     unsafe { System.realloc(block, layout, new_size) }

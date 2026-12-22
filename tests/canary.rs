@@ -10,7 +10,8 @@
 //!   wrote, and the branch depends on it.
 //! - `slab_full_window_checksum` and `slab_committed_bytes_branch` are the same
 //!   two over a slab lease, of a pool of one 4096-byte slot, so the byte past
-//!   the window is past its arena.
+//!   the window is past its arena: past a block of the allocator, or, where the
+//!   pool maps its arenas, in the guard page.
 //! - `slab_neighbour_checksum` folds a full slab lease whose neighbour slot is
 //!   live. Under `--cfg memslab_canary_cross_slot`, the extra byte is the
 //!   neighbour's first.
@@ -67,8 +68,8 @@ fn slab(classes: &[ClassSpec]) -> LocalSlabPool {
 
 #[test]
 fn slab_full_window_checksum() {
-  // One slot: slot 0 is its arena's last, so the byte past the full window is
-  // past the arena.
+  // One slot: slot 0 is its arena's last, so on a page of 4 KiB the byte past
+  // the full window is past the arena.
   let pool = slab(&[ClassSpec::new(4096, 1)]);
   let mut lease = pool.checkout(0).unwrap();
   lease.extend_from_slice(&[0xA5; 4096]).unwrap();
