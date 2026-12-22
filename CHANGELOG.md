@@ -11,7 +11,12 @@
 - `LocalSlabPool` and `SlabLease`, behind `alloc` or `std`: the slab pool, one page-aligned arena of fixed-size slots per size class, and its lease. The pool checks out by size or by class, falls back to the heap under its `HeapFallback`, and reports `ClassStats` per class. The lease has `HeapLease`'s window, and adds `slot`, `is_heap`, `as_ptr`, `as_mut_ptr`, `into_vec` for a heap-backed lease, and `to_vec`.
 - The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks; `SizeClass` and `SlotId`.
 - `BuildError`, and its payloads `TooManyClasses`, `BadAlign` and `ClassFault`; `CheckoutError::Exhausted` and `CheckoutError::NoSuchClass`.
+- With `std` on Linux, `LocalSlabPool` maps its arenas itself, each as private anonymous memory with a page without access behind it. Every other build takes them from the global allocator.
+- `PoolConfig::with_prefault`, which touches every page of the arenas while the pool is built, and `PoolConfig::with_lock`, which locks mapped arenas into memory. `BuildError::Lock`, with its payload `LockRefused`, says how much memory the lock needed and how much the process may lock; `BuildError::LockUnsupported` is the refusal of a pool whose arenas are not mapped.
+- `ResolvedConfig::footprint`: every byte that a pool will take, before it is built.
+- `LocalSlabPool::checkout_slot`: a slot or nothing, never a heap lease.
+- `LocalSlabPool::trim`, and its report `Trimmed`: the memory of free slots goes back to the system, in the whole pages that no other slot touches.
 - The constants `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
-- The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size.
+- The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size, and on Linux with `mm` and `process` too, for the mapped arenas.
 - `ScratchSlab`, `ScratchGuard`, `ScratchScope` and `ScratchBusy`, behind `alloc` or `std`: a safe, reusable per-worker scratch buffer, zeroed once at construction, with bump scopes, dynamic shared borrows and an optional wipe, under which every access opens on zeros.
 - `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError` and `InFlightVec`, behind `alloc` or `std`: a safe, thread-local fixed-budget LIFO cache of pre-reserved `Vec<u8>` buffers with optional wipe-on-return, refusal counters and a leak-on-drop in-flight holder.

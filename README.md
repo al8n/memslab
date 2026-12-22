@@ -31,7 +31,7 @@ A network driver that keeps a buffer per connection pays for it whether the conn
 - `HeapBufPool` and `HeapLease`: one heap allocation per checkout. It is the baseline the slab pool is measured against, and the pool for work-stealing runtimes, whose futures need `Send` buffers.
 - `ScratchSlab`, `ScratchGuard`, `ScratchScope` and `ScratchBusy`: a reusable per-worker scratch buffer, zeroed once at construction, with bump scopes, dynamic shared borrows and an optional high-water wipe, written in safe code.
 - `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError` and `InFlightVec`: a fixed-budget, thread-local LIFO cache of pre-reserved `Vec<u8>` buffers and its leak-on-drop in-flight holder, written in safe code.
-- The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks once; `SizeClass`, `SlotId` and `ClassStats`.
+- The configuration: `PoolConfig`, `ClassSpec` and `HeapFallback`, and `ResolvedConfig`, which `PoolConfig::resolve` checks once; `SizeClass`, `SlotId`, `ClassStats` and `Trimmed`.
 - The sealed traits `BufPool` and `BufLease`, which every pool and lease of the crate implements.
 - The errors `CheckoutError`, `LeaseError`, `FillError`, `RelocateError`, `BuildError`, `ScratchBusy` and `VecCacheError`, and their payloads.
 - The constants `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
@@ -92,6 +92,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // copies its data, and its slot returns to the pool at once.
   let owned = lease.into_vec().or_else(|lease| lease.to_vec())?;
   assert_eq!(owned, b"200 OK\r\nbody");
+  Ok(())
+}
+```
+
+A pool with a fixed budget, and what to do after a burst:
+
+```rust
+use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let config = PoolConfig::new()
+    .with_classes(&[ClassSpec::new(16 << 10, 64)])
+    .with_heap_fallback(HeapFallback::Never)
+    .with_prefault(true)
+    .resolve()?;
+  // Every byte the pool will take is known before it is built.
+  assert!(config.footprint() >= 64 * (16 << 10));
+  let pool = LocalSlabPool::from_resolved(&config)?;
+
+  // A slot or nothing: an empty class is a limit that the caller sees.
+  let (class, _) = pool.classes().next().expect("the pool has one class");
+  let burst: Vec<_> = std::iter::from_fn(|| pool.checkout_slot(class)).collect();
+  assert_eq!(burst.len(), 64);
+  drop(burst);
+
+  // After a burst, the memory of all free slots but 8 goes back to the system:
+  // that of 56 slots here, or of none where the arenas are the allocator's.
+  // The slots stay free.
+  let trimmed = pool.trim(8);
+  assert!(matches!(trimmed.slots(), 0 | 56));
+  assert_eq!(pool.stats(class).map(|stats| stats.free()), Some(64));
   Ok(())
 }
 ```
@@ -160,21 +191,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `MIN_POOLED_LEN`, `DEFAULT_MAX_HEAP_LEN`, `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES`, `MAX_SLOTS` | ✓ | ✓ | ✓ |
 | `PoolConfig`, `ResolvedConfig`, `ClassSpec`, `HeapFallback`, `SizeClass`, `SlotId` | ✓ | ✓ | ✓ |
 | `HeapBufPool`, `HeapLease` | | ✓ | ✓ |
-| `LocalSlabPool`, `SlabLease`, `ClassStats` | | ✓ | ✓ |
+| `LocalSlabPool`, `SlabLease`, `ClassStats`, `Trimmed`, `ResolvedConfig::footprint` | | ✓ | ✓ |
+| Arenas that the pool maps itself, and so `trim` and `with_lock` | | | on Linux |
 | `ScratchSlab`, `ScratchGuard`, `ScratchScope`, `ScratchBusy` | | ✓ | ✓ |
 | `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError`, `InFlightVec` | | ✓ | ✓ |
 
 `std` is the default. `std` and `alloc` are independent: `alloc` alone gives both pools without the standard library. A configuration resolves in every tier; only `std` on Unix asks the host for its page size, and every other build takes it as 4096.
 
-## The page size, on Linux
+## Where the arenas come from
+
+With `std` on Linux a slab pool maps each arena itself, as private anonymous memory. Everywhere else, and under miri, the global allocator gives it. A mapped arena can do three things more:
+
+- One page without access lies behind it, so an access that runs past its end faults at once.
+- `trim` gives the memory of free slots back to the system after a burst. The system takes whole pages, and a page goes back only when every slot that touches it is free. On other arenas `trim` does nothing.
+- `PoolConfig::with_lock` keeps it in memory. The process's limit is `RLIMIT_MEMLOCK`, by default 8 MiB, and going past it is an error that says how much was needed and how much is allowed. Where arenas are not mapped, asking for a lock is an error too.
+
+`PoolConfig::with_prefault` touches every page while the pool is built, and `ResolvedConfig::footprint` is every byte the pool will take. Both work with every kind of arena.
+
+## The page size
 
 A slab pool aligns each arena to the host's page. With `std` on Unix, ESP-IDF aside, memslab asks rustix, and turns on rustix's `use-libc-auxv` feature, so `page_size()` is one call to libc's `sysconf`, which cannot panic. Cargo unifies features across a build, so every other rustix user in the same binary then reads its auxv values through libc's `getauxval` too.
 
 ## Unsafe code and its gates
 
-The crate root denies `unsafe_code`, and only the five modules that `ci/unsafe_allowlist.txt` lists may lower it, which `ci/unsafe_check.py` enforces: `traits`, `heap`, `slab::arena`, `slab::lease`, and `sanitize`, which exists only under CI's AddressSanitizer cfg. Every `unsafe` block holds one operation, under a `// SAFETY:` comment that names its row of the design's unsafe inventory and the invariant it uses.
+The crate root denies `unsafe_code`, and only the seven modules that `ci/unsafe_allowlist.txt` lists may lower it, which `ci/unsafe_check.py` enforces: `traits`, `heap`, `slab::mapped`, `slab::allocated`, `slab::arena`, `slab::lease`, and `sanitize`, which exists only under the cfgs of CI's memory tools. Every `unsafe` block holds one operation, under a `// SAFETY:` comment that names its row of the design's unsafe inventory and the invariant it uses.
 
-CI runs every test under miri (Stacked and Tree Borrows, on x86_64, i686 and s390x), AddressSanitizer with free slab slots poisoned, LeakSanitizer, MemorySanitizer and valgrind. It checks the slab pool and the configuration against reference models with property tests, counts every allocation the pools make, fuzzes both pools and the configuration, and runs the paths that leak by design, such as a forgotten lease, in steps of their own. It also links a `#[no_panic]` shim of each heap and slab operation in a release build, building a slab pool's arenas included. The one edge left unshimmed is the `Rc::new` that holds a slab pool's arenas, whose allocation failure aborts. Each memory gate is proven to bite by a canary: a deliberate defect behind a cfg that no shipped build sets, which the gate must report. The canaries are an over-read, an uninitialized commit, a read into a neighbouring slot, one slot leased twice, and a read of a slot after its return.
+CI runs every test under miri (Stacked and Tree Borrows, on x86_64, i686 and s390x), AddressSanitizer with free slab slots poisoned, LeakSanitizer, MemorySanitizer and valgrind. It checks the slab pool and the configuration against reference models with property tests, counts every allocation the pools make, compares what `trim` gives back with the kernel's own page map, fuzzes both pools and the configuration, and runs the paths that leak by design, such as a forgotten lease, in steps of their own. It also links a `#[no_panic]` shim of each heap and slab operation in a release build, building a slab pool's arenas included. The one edge left unshimmed is the `Rc::new` that holds a slab pool's arenas, whose allocation failure aborts. Each memory gate is proven to bite by a canary: a deliberate defect behind a cfg that no shipped build sets, which the gate must report. The canaries are an over-read, an uninitialized commit, a read into a neighbouring slot, one slot leased twice, and a read of a slot after its return.
+
+A memory tool takes mapped memory for initialized, and sees no bound behind it. If you run one over code that uses a slab pool, let the pool tell it better: build with `--cfg memslab_asan_poison` for AddressSanitizer, `--cfg memslab_msan` for MemorySanitizer, or `--cfg memslab_memcheck` for Valgrind's memcheck on x86_64. `--cfg memslab_heap_arenas` takes the arenas from the global allocator on Linux too.
 
 ## MSRV
 
