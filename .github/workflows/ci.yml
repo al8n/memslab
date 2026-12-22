@@ -543,6 +543,12 @@ jobs:
   # (`ci/sanitizer.sh`), then each canary under the sanitizer that must report
   # it. `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
   # not be built with a sanitizer.
+  #
+  # The pool maps its arenas here, and a sanitizer takes mapped memory for
+  # initialized and sees no redzone behind it. `memslab_asan_poison` and
+  # `memslab_msan` make the pool tell it better. So the slab's over-read and
+  # uninit canaries run twice: over mapped arenas, and over heap arenas, which
+  # every other target has (`memslab_heap_arenas`).
   sanitizer:
     name: sanitizer
     runs-on: ubuntu-latest
@@ -597,13 +603,23 @@ jobs:
           -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary -- --exact committed_bytes_branch
       # The slab's arena is one 4096-byte block, and its full slot is its last,
       # so the byte past the window is in the block's right redzone.
-      - name: The slab over-read canary under ASan (MUST FAIL)
+      - name: The slab over-read canary under ASan, heap arena (MUST FAIL)
         env:
-          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_canary_overread
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_heap_arenas --cfg memslab_canary_overread
           ASAN_OPTIONS: detect_odr_violation=0
         run: >-
-          bash ci/must_fail.sh "the slab over-read canary under ASan"
+          bash ci/must_fail.sh "the slab over-read canary under ASan, heap arena"
           'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
+      # The byte past the window is the first of the guard page, which the pool
+      # poisons. ASan reports it by its poison, before the read can fault.
+      - name: The slab over-read canary under ASan, mapped arena (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_asan_poison --cfg memslab_canary_overread
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: >-
+          bash ci/must_fail.sh "the slab over-read canary under ASan, mapped arena"
+          'ERROR: AddressSanitizer: use-after-poison' 'READ of size 1'
           -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
       # With free slots poisoned, the return's read of the slot it has just
       # pushed is a read of poisoned memory.
@@ -617,11 +633,18 @@ jobs:
           -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_read_after_return
       # MSan runs with no rustix cfg; `--cfg rustix_use_libc` is the
       # recorded fallback, if this run reports inside rustix.
-      - name: The slab uninit canary under MSan (MUST FAIL)
+      - name: The slab uninit canary under MSan, heap arena (MUST FAIL)
         env:
-          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_canary_uninit
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_heap_arenas --cfg memslab_canary_uninit
         run: >-
-          bash ci/must_fail.sh "the slab uninit canary under MSan"
+          bash ci/must_fail.sh "the slab uninit canary under MSan, heap arena"
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
+      - name: The slab uninit canary under MSan, mapped arena (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_msan --cfg memslab_canary_uninit
+        run: >-
+          bash ci/must_fail.sh "the slab uninit canary under MSan, mapped arena"
           'WARNING: MemorySanitizer: use-of-uninitialized-value'
           -- cargo -Zbuild-std test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
 
@@ -630,6 +653,11 @@ jobs:
   # the target triple. `--error-exitcode=1` turns a report into a failure; with
   # `--leak-check=full --errors-for-leak-kinds=definite`, a definite leak is an
   # error, and a possible one is reported but is not.
+  #
+  # memcheck takes mapped memory for initialized. Under `memslab_memcheck` the
+  # pool tells it better, by a client request. So the job runs over mapped
+  # arenas, and over heap arenas, whose bounds and leaks memcheck knows by
+  # itself. The slab's two canaries run over both.
   valgrind:
     name: valgrind
     runs-on: ubuntu-latest
@@ -658,8 +686,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y valgrind
           valgrind --version
-      - name: Every release test binary under memcheck
+      - name: Every release test binary under memcheck, mapped arenas
         shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_memcheck
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: Every release test binary under memcheck, heap arenas
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_heap_arenas
         run: |
           set -euo pipefail
           log="$(mktemp)"
@@ -702,22 +742,42 @@ jobs:
       # The slab's arena is one 4096-byte block on the 4 KiB-page runner, and
       # its full slot is its last: memcheck prints the size with a thousands
       # separator.
-      - name: The slab over-read canary under memcheck (MUST FAIL)
+      - name: The slab over-read canary under memcheck, heap arena (MUST FAIL)
         shell: bash
         env:
-          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          RUSTFLAGS: -Dwarnings --cfg memslab_heap_arenas --cfg memslab_canary_overread
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
-            bash ci/must_fail.sh "the slab over-read canary under memcheck" \
+            bash ci/must_fail.sh "the slab over-read canary under memcheck, heap arena" \
             'Invalid read of size 1' '0 bytes after a block of size 4,096' \
             -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
-      - name: The slab uninit canary under memcheck (MUST FAIL)
+      # The byte is the first of the guard page. memcheck reports the read, and
+      # then the page ends the process.
+      - name: The slab over-read canary under memcheck, mapped arena (MUST FAIL)
         shell: bash
         env:
-          RUSTFLAGS: -Dwarnings --cfg memslab_canary_uninit
+          RUSTFLAGS: -Dwarnings --cfg memslab_memcheck --cfg memslab_canary_overread
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
-            bash ci/must_fail.sh "the slab uninit canary under memcheck" \
+            bash ci/must_fail.sh "the slab over-read canary under memcheck, mapped arena" \
+            'Invalid read of size 1' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_full_window_checksum
+      - name: The slab uninit canary under memcheck, heap arena (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_heap_arenas --cfg memslab_canary_uninit
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the slab uninit canary under memcheck, heap arena" \
+            'Conditional jump or move depends on uninitialised value(s)' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
+      - name: The slab uninit canary under memcheck, mapped arena (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_memcheck --cfg memslab_canary_uninit
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the slab uninit canary under memcheck, mapped arena" \
             'Conditional jump or move depends on uninitialised value(s)' \
             -- cargo test --release --target x86_64-unknown-linux-gnu --test canary -- --exact slab_committed_bytes_branch
 
@@ -789,20 +849,20 @@ jobs:
             -- cargo fuzz run heap_ops "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
       # The seed is `lease_ops`'s canary input: no wipe, `Never`,
       # `checkout(16384)`, which is class 2's one slot, the last of its arena,
-      # then an extend of 16384 bytes, which fills the window. Slots are not
-      # poisoned here: the byte read is past the arena, which ASan names
-      # `heap-buffer-overflow`.
+      # then an extend of 16384 bytes, which fills the window. The arena is
+      # mapped and its guard page poisoned, as in the run above, so the byte read
+      # is one that ASan names `use-after-poison`.
       - name: The slab over-read canary under cargo-fuzz (MUST FAIL)
         working-directory: fuzz
         shell: bash
         env:
-          RUSTFLAGS: -Dwarnings --cfg memslab_canary_overread
+          RUSTFLAGS: -Dwarnings --cfg memslab_asan_poison --cfg memslab_canary_overread
         run: |
           seed="$RUNNER_TEMP/slab-canary-seed"
           mkdir -p "$seed"
           printf '\x00\x00\x00\x00\x40\x02\x00\x40' > "$seed/input"
           bash ../ci/must_fail.sh "the slab over-read canary under cargo-fuzz" \
-            'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
+            'ERROR: AddressSanitizer: use-after-poison' 'READ of size 1' \
             -- cargo fuzz run lease_ops "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
       - name: Upload the crashing inputs
         if: failure()

@@ -7,10 +7,16 @@
 #   that ran no test.
 # - The AddressSanitizer run keeps leak detection on, and sets only
 #   `detect_odr_violation=0`. The separate LeakSanitizer run stays.
-# - The AddressSanitizer run sets `--cfg memslab_asan_poison`, so free slab
-#   slots are poisoned, and an access to one is reported (design §4, U12).
-#   LeakSanitizer cannot take the cfg: it lacks the ASan runtime.
-# - The MemorySanitizer run tracks origins.
+# - The AddressSanitizer runs set `--cfg memslab_asan_poison`, so free slab
+#   slots are poisoned, and an access to one is reported (design §4, U12), and
+#   so is the guard page behind a mapped arena. LeakSanitizer cannot take the
+#   cfg: it lacks the ASan runtime.
+# - AddressSanitizer runs twice: over mapped arenas, which the pool has on
+#   Linux, and over heap arenas, which it has everywhere else.
+# - LeakSanitizer runs over heap arenas. It knows only what `malloc` gave out,
+#   so it would not see a mapped arena that stayed behind.
+# - The MemorySanitizer run tracks origins, and sets `--cfg memslab_msan`, so
+#   that a new mapped arena is uninitialized memory to it (U19).
 # - Every `RUSTFLAGS` starts with `-Dwarnings`.
 # - `set -euo pipefail` replaces `set -ex`, so a run that fails inside its
 #   pipe into `tee` fails the script.
@@ -30,16 +36,24 @@ ASAN_OPTIONS="detect_odr_violation=0" \
 bash ci/require_tests.sh "$log"
 echo "::endgroup::"
 
-echo "::group::LeakSanitizer"
+echo "::group::AddressSanitizer, with leak detection, over heap arenas"
 log="$(mktemp)"
-RUSTFLAGS="-Dwarnings -Zsanitizer=leak" \
+ASAN_OPTIONS="detect_odr_violation=0" \
+  RUSTFLAGS="-Dwarnings -Zsanitizer=address --cfg memslab_asan_poison --cfg memslab_heap_arenas" \
+  cargo test --tests --target "$TARGET" --all-features 2>&1 | tee "$log"
+bash ci/require_tests.sh "$log"
+echo "::endgroup::"
+
+echo "::group::LeakSanitizer, over heap arenas"
+log="$(mktemp)"
+RUSTFLAGS="-Dwarnings -Zsanitizer=leak --cfg memslab_heap_arenas" \
   cargo test --tests --target "$TARGET" --all-features 2>&1 | tee "$log"
 bash ci/require_tests.sh "$log"
 echo "::endgroup::"
 
 echo "::group::MemorySanitizer, with origins"
 log="$(mktemp)"
-RUSTFLAGS="-Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins" \
+RUSTFLAGS="-Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_msan" \
   cargo -Zbuild-std test --tests --target "$TARGET" --all-features 2>&1 | tee "$log"
 bash ci/require_tests.sh "$log"
 echo "::endgroup::"
