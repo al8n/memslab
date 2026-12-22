@@ -91,8 +91,11 @@ impl VecCacheConfig {
     }
   }
 
-  /// Sets whether [`LocalVecCache::recycle`] and cache drop zeroize the entire
-  /// capacity `[0, capacity())` of each returned or cached `Vec<u8>`.
+  /// Sets whether [`LocalVecCache::recycle`] zeroizes the entire capacity
+  /// `[0, capacity())` of each `Vec<u8>` it is given, cached or refused.
+  ///
+  /// The cache's drop has nothing left to wipe: every block in it was wiped on
+  /// the way in, or was never handed out.
   #[inline]
   #[must_use]
   pub const fn with_zeroize_on_return(self, on: bool) -> Self {
@@ -120,7 +123,7 @@ impl VecCacheConfig {
     self.max_capacity
   }
 
-  /// Whether `recycle` and drop zeroize the buffer's capacity.
+  /// Whether `recycle` zeroizes the buffer's capacity.
   #[inline]
   pub const fn zeroize_on_return(&self) -> bool {
     self.zeroize
@@ -285,6 +288,11 @@ impl LocalVecCache {
   /// Always clears `vec` first, and if `zeroize_on_return` is enabled also
   /// zeroizes its entire capacity `[0, vec.capacity())` before deciding the
   /// outcome.
+  ///
+  /// A `Vec` from elsewhere is accepted when its capacity is in range. A program
+  /// with one cache that wipes and one that does not has to keep their buffers
+  /// apart: a `Vec` recycled into the wrong one stays there, and without the
+  /// wipe its old bytes stay in its spare capacity.
   #[inline]
   pub fn recycle(&self, mut vec: Vec<u8>) -> Recycled {
     vec.clear();

@@ -43,6 +43,17 @@ fn new_makes_one_plus_count_allocations() {
 }
 
 #[test]
+fn a_count_past_the_address_space_is_refused_without_allocating() {
+  let (res, counts) = measure(|| LocalVecCache::new(VecCacheConfig::new(usize::MAX, 1)));
+  match res {
+    Err(VecCacheError::Alloc(failed)) => assert_eq!(failed.bytes(), usize::MAX),
+    Err(other) => panic!("expected Alloc, got {other:?}"),
+    Ok(_) => panic!("expected failure, got Ok"),
+  }
+  assert_eq!(counts, Counts::default());
+}
+
+#[test]
 fn failed_new_frees_what_it_made() {
   let cfg = VecCacheConfig::new(4, 1024);
   let stack_bytes = 4 * mem::size_of::<Option<Vec<u8>>>();
@@ -154,6 +165,19 @@ fn wipe_zeroes_a_cached_block_at_drop() {
   let cache = LocalVecCache::new(VecCacheConfig::new(1, 64).with_zeroize_on_return(true)).unwrap();
   let mut v = cache.take().unwrap();
   v.extend_from_slice(SECRET);
+  assert_eq!(cache.recycle(v), Recycled::Cached);
+  arm();
+  drop(cache);
+  assert_eq!(probed(), [0; 12]);
+}
+
+#[test]
+fn wipe_covers_the_bytes_past_len() {
+  let cache = LocalVecCache::new(VecCacheConfig::new(1, 64).with_zeroize_on_return(true)).unwrap();
+  let mut v = cache.take().unwrap();
+  v.extend_from_slice(SECRET);
+  // `clear` leaves the bytes in the block's spare capacity.
+  v.clear();
   assert_eq!(cache.recycle(v), Recycled::Cached);
   arm();
   drop(cache);
