@@ -13,3 +13,5 @@
 - `BuildError`, and its payloads `TooManyClasses`, `BadAlign` and `ClassFault`; `CheckoutError::Exhausted` and `CheckoutError::NoSuchClass`.
 - The constants `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
 - The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size.
+- `ScratchSlab`, `ScratchGuard`, `ScratchScope` and `ScratchBusy`, behind `alloc` or `std`: a safe, reusable per-worker scratch buffer, zeroed once at construction, with bump scopes, dynamic shared borrows and an optional wipe, under which every access opens on zeros.
+- `LocalVecCache`, `VecCacheConfig`, `Recycled`, `VecCacheStats`, `VecCacheError` and `InFlightVec`, behind `alloc` or `std`: a safe, thread-local fixed-budget LIFO cache of pre-reserved `Vec<u8>` buffers with optional wipe-on-return, refusal counters and a leak-on-drop in-flight holder.
