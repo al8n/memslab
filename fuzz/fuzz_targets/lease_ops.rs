@@ -16,7 +16,7 @@
 //! | `opcode & 15` | Operation |
 //! |---|---|
 //! | 0 | `checkout(arg)`, which pushes the new lease |
-//! | 1 | `checkout_class` of class `arg % 4` |
+//! | 1 | `checkout_class` of class `arg % 4`, or `checkout_slot` with bit 2 of `arg` set |
 //! | 2 | `extend_from_slice` of `arg` bytes |
 //! | 3 | `min(arg, spare_len)` bytes written into the spare, then `commit` |
 //! | 4 | `fill_with`, returning a prefix of `min(arg, spare_len)` bytes |
@@ -30,7 +30,7 @@
 //! | 12 | `to_vec()`, compared |
 //! | 13 | a drop of the lease |
 //! | 14 | an overwrite through `data_mut()` |
-//! | 15 | a drop of the pool handle; later checkouts are skipped |
+//! | 15 | `arg` odd: `trim((arg >> 1) % 4)`. Even: a drop of the pool handle; later checkouts and trims are skipped |
 //!
 //! After each operation, the harness first folds every byte of the acted-on
 //! lease's `data()` through `black_box`, so a read past the window reaches
@@ -290,8 +290,16 @@ fuzz_target!(|bytes: &[u8]| {
       (1, _) => match &pool {
         Some(handle) if live.len() < MAX_LIVE => {
           let class = arg % 4;
-          let expected = model.checkout_class(class);
-          take(&mut live, handle.checkout_class(classes[class]), expected)
+          if arg & 4 == 0 {
+            let expected = model.checkout_class(class);
+            take(&mut live, handle.checkout_class(classes[class]), expected)
+          } else {
+            let expected = model.checkout_slot(class);
+            let got = handle.checkout_slot(classes[class]);
+            assert_eq!(got.as_ref().map(observed), expected);
+            live.extend(got.map(Live::new));
+            None
+          }
         }
         _ => None,
       },
@@ -424,6 +432,20 @@ fuzz_target!(|bytes: &[u8]| {
           *byte = byte.wrapping_add(opcode);
         }
         Some(i)
+      }
+      (15, _) if arg % 2 == 1 => {
+        if let Some(handle) = &pool {
+          let keep = ((arg >> 1) % 4) as u16;
+          // The arenas are mapped on Linux, and elsewhere a trim does nothing.
+          let expected = if cfg!(target_os = "linux") {
+            model.trim(keep, handle.arena_align())
+          } else {
+            (0, 0)
+          };
+          let trimmed = handle.trim(keep);
+          assert_eq!((trimmed.slots(), trimmed.bytes()), expected);
+        }
+        None
       }
       (15, _) => {
         pool = None;
