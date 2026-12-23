@@ -27,3 +27,5 @@ Cargo.lock
 # The fuzz workspace's findings and its working corpus.
 fuzz/artifacts/
 fuzz/corpus/
+memslab-uring/fuzz/artifacts/
+memslab-uring/fuzz/corpus/

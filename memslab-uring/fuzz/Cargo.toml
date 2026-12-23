@@ -1,0 +1,24 @@
+[package]
+name = "memslab-uring-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+memslab-uring = { path = ".." }
+
+# It needs `--cfg memslab_uring_sim`, which compiles the simulated kernel and the
+# ring's model into the library.
+[[bin]]
+name = "ring_model"
+path = "fuzz_targets/ring_model.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: a workspace of its own, so no build of the ring compiles it.
+[workspace]

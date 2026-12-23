@@ -201,4 +201,20 @@ impl Kernel for Apart {
   fn affinity(&self) -> Result<CpuSet, Errno> {
     Ok(near())
   }
+
+  fn descriptor_limit(&self) -> Option<u64> {
+    None
+  }
+
+  fn counter(&self) -> Result<(), Errno> {
+    unreachable!("nobody waits here")
+  }
+
+  fn take(&self, _counter: &()) -> Result<u64, Errno> {
+    unreachable!("nobody waits here")
+  }
+
+  fn now(&self) -> u64 {
+    unreachable!("nobody waits here")
+  }
 }

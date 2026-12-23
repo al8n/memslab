@@ -15,6 +15,13 @@
 //!
 //! A wait that nothing would ever end is a panic here, because a real one would
 //! hang.
+//!
+//! # What it chooses
+//!
+//! By itself it does what the real kernel does when nothing is in its way. A
+//! test can give it [choices](Sim::choose): then it takes entries in part,
+//! finishes operations in another order, lets a wait end early, or tries an
+//! operation again when a cancel looks for it.
 
 use core::{
   alloc::Layout,
@@ -91,7 +98,7 @@ impl Release {
   }
 }
 
-/// A system call that a test can make fail.
+/// A system call that a test can count, and make fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Call {
   Setup,
@@ -99,6 +106,30 @@ pub(crate) enum Call {
   Register,
   Enter,
   Affinity,
+  Counter,
+}
+
+/// What the kernel does where it is free to choose: one byte for each choice.
+/// Without a byte it chooses the first possibility, the ordinary one.
+#[derive(Debug, Default)]
+struct Choices(VecDeque<u8>);
+
+impl Choices {
+  /// One of `count` possibilities.
+  fn of(&mut self, count: usize) -> usize {
+    if count < 2 {
+      return 0;
+    }
+    self
+      .0
+      .pop_front()
+      .map_or(0, |byte| usize::from(byte) % count)
+  }
+
+  /// Whether something rare happens.
+  fn rarely(&mut self) -> bool {
+    self.of(8) == 1
+  }
 }
 
 /// Something that happens outside the ring while it waits.
@@ -128,6 +159,31 @@ struct World {
   without: Vec<IoringOp>,
   /// The last word on what a setup reports.
   twist: Option<fn(&mut io_uring_params)>,
+  /// The nanoseconds that calls have waited.
+  clock: u64,
+  /// How many descriptors this process may have open.
+  descriptors: Option<u64>,
+  /// The requests of an instance that has gone, if they outlive it.
+  orphans: Vec<Request>,
+  rules: Rules,
+}
+
+/// How this kernel differs from an obliging one, and what it is strict about.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Rules {
+  /// Closing a descriptor that an entry names is a panic. The real kernel lets
+  /// it happen, and the number then names something else.
+  pub(crate) no_early_close: bool,
+  /// No cancel finds a request, so it is over when its file is ready, or never.
+  pub(crate) no_cancel: bool,
+  /// The work that waits for the ring's call goes on waiting, as if there were
+  /// always enough other work in front of it.
+  pub(crate) no_deferred_work: bool,
+  /// A completion that does not fit is lost, as if there were no memory to keep
+  /// it in.
+  pub(crate) no_memory: bool,
+  /// The next call to enter the ring is a panic.
+  pub(crate) panic: bool,
 }
 
 impl Sim {
@@ -142,7 +198,71 @@ impl Sim {
       lacking: IoringFeatureFlags::empty(),
       without: Vec::new(),
       twist: None,
+      clock: 0,
+      descriptors: None,
+      orphans: Vec::new(),
+      rules: Rules::default(),
     })))
+  }
+
+  /// Changes the rules.
+  pub(crate) fn rule(&self, change: impl FnOnce(&mut Rules)) {
+    change(&mut self.0.borrow_mut().rules);
+  }
+
+  /// Gives the kernel its next choices.
+  pub(crate) fn choose(&self, choices: impl IntoIterator<Item = u8>) {
+    let mut world = self.0.borrow_mut();
+    let instance = world.instance.as_mut().expect("an instance that chooses");
+    instance.choices.0.extend(choices);
+  }
+
+  /// Allows this process so many descriptors.
+  pub(crate) fn allow_descriptors(&self, count: u64) {
+    self.0.borrow_mut().descriptors = Some(count);
+  }
+
+  /// How many entries the kernel has taken so far.
+  pub(crate) fn taken(&self) -> u64 {
+    self.0.borrow().instance.as_ref().map_or(0, |it| it.taken)
+  }
+
+  /// The numbers of everything that the kernel has: of the entries that it has
+  /// not taken, of the requests in flight, and of the completions that did not
+  /// fit. The completions in the queue are not among them.
+  pub(crate) fn numbers(&self) -> Vec<u64> {
+    let world = self.0.borrow();
+    let instance = world.instance.as_ref().expect("an instance");
+    let queued = instance.queued().into_iter().map(|(number, _)| number);
+    let in_flight = instance.requests.values().map(|request| request.user_data);
+    let kept = instance.kept.iter().map(Completion::user_data);
+    queued.chain(in_flight).chain(kept).collect()
+  }
+
+  /// Posts a completion that belongs to no request.
+  pub(crate) fn forge(&self, completion: Completion) {
+    let mut world = self.0.borrow_mut();
+    let instance = world.instance.as_mut().expect("an instance");
+    instance.write(completion);
+  }
+
+  /// Lets the requests of an instance that has gone do their last work: they
+  /// write where their entries said. On Linux 6.1 that happens on the thread of
+  /// the ring, after its descriptor was closed.
+  pub(crate) fn finish_orphans(&self) -> usize {
+    let orphans = core::mem::take(&mut self.0.borrow_mut().orphans);
+    for request in &orphans {
+      if let Wanted::Bytes { into, len, .. } = request.wanted {
+        for index in 0..len {
+          // SAFETY: `index` is below the length that the entry gave.
+          let place = unsafe { into.add(index) };
+          // SAFETY: the ring has to keep the memory for as long as the request
+          // has not completed, and it never has.
+          unsafe { place.write(0xEE) };
+        }
+      }
+    }
+    orphans.len()
   }
 
   pub(crate) fn release(&self) -> Release {
@@ -185,7 +305,7 @@ impl Sim {
   }
 
   /// A new counter at zero.
-  pub(crate) fn counter(&self) -> SimFd {
+  pub(crate) fn new_counter(&self) -> SimFd {
     self.fd(Kind::Counter(0))
   }
 
@@ -219,7 +339,7 @@ impl Sim {
   }
 
   /// Takes what a counter holds: nothing if it is at zero.
-  pub(crate) fn take(&self, counter: &SimFd) -> Option<u64> {
+  pub(crate) fn empty(&self, counter: &SimFd) -> Option<u64> {
     let mut world = self.0.borrow_mut();
     let id = world.files.find(counter.number)?;
     match &mut world.files.all[id].kind {
@@ -292,6 +412,7 @@ impl World {
     if instance.holders == 0 {
       for request in core::mem::take(&mut instance.requests).into_values() {
         self.files.release(request.file);
+        self.orphans.push(request);
       }
       self.instance = None;
       self.wake();
@@ -406,19 +527,28 @@ impl Kernel for Sim {
   ) -> Result<u32, Errno> {
     let world = &mut *self.0.borrow_mut();
     world.call(Call::Enter)?;
+    assert!(!world.rules.panic, "this call was to be a panic");
     let instance = world.instance.as_mut().ok_or(Errno::BADF)?;
     if instance.owner != thread::current().id() {
       return Err(Errno::EXIST);
     }
-    let taken = if submit > 0 {
-      let taken = instance.submit(&mut world.files, submit);
+    instance.rules = world.rules;
+    let mut taken = 0;
+    if submit > 0 {
+      // Without memory for a request the kernel stops, and takes no more.
+      let wanted = if instance.choices.rarely() {
+        instance.choices.of(submit as usize) as u32
+      } else {
+        submit
+      };
+      taken = instance.submit(&mut world.files, wanted);
+      if taken == 0 && wanted < submit {
+        return Err(Errno::AGAIN);
+      }
       if taken != submit {
         return Ok(taken);
       }
-      taken
-    } else {
-      0
-    };
+    }
     if !flags.contains(IoringEnterFlags::GETEVENTS) {
       return Ok(taken);
     }
@@ -435,6 +565,23 @@ impl Kernel for Sim {
   fn affinity(&self) -> Result<CpuSet, Errno> {
     self.0.borrow_mut().call(Call::Affinity)?;
     Ok(near())
+  }
+
+  fn descriptor_limit(&self) -> Option<u64> {
+    self.0.borrow().descriptors
+  }
+
+  fn counter(&self) -> Result<SimFd, Errno> {
+    self.0.borrow_mut().call(Call::Counter)?;
+    Ok(self.new_counter())
+  }
+
+  fn take(&self, counter: &SimFd) -> Result<u64, Errno> {
+    self.empty(counter).ok_or(Errno::AGAIN)
+  }
+
+  fn now(&self) -> u64 {
+    self.0.borrow().clock
   }
 }
 
@@ -480,14 +627,20 @@ impl World {
       return Ok(());
     }
     let target = instance.read_by_ring().wrapping_add(at_least);
+    let interrupted = instance.choices.rarely();
     let ended = loop {
-      let ended = match (self.soon.pop_front(), within) {
-        (Some(Soon::Signal(counter)), _) => {
-          self.signal(counter);
-          Ok(())
-        }
-        (None, Some(_)) => Err(Errno::TIME),
-        (None, None) => panic!("nothing would ever end this wait"),
+      let ended = if interrupted {
+        Err(Errno::INTR)
+      } else if within == Some(Duration::ZERO) {
+        Err(Errno::TIME)
+      } else if let Some(Soon::Signal(counter)) = self.soon.pop_front() {
+        self.signal(counter);
+        Ok(())
+      } else if let Some(within) = within {
+        self.clock += u64::try_from(within.as_nanos()).unwrap();
+        Err(Errno::TIME)
+      } else {
+        panic!("nothing would ever end this wait")
       };
       let instance = self.instance.as_mut().expect("the caller's instance");
       let missing = target.wrapping_sub(instance.tail);
@@ -513,6 +666,17 @@ impl Drop for SimFd {
   fn drop(&mut self) {
     let mut world = self.kernel.0.borrow_mut();
     let id = world.files.find(self.number).expect("an open descriptor");
+    if world.rules.no_early_close
+      && let Some(instance) = &world.instance
+      && !thread::panicking()
+    {
+      let named = instance
+        .queued()
+        .iter()
+        .any(|(_, fd)| *fd == Some(self.number))
+        || instance.requests.values().any(|it| it.fd == self.number);
+      assert!(!named, "a descriptor is closed while an entry names it");
+    }
     world.files.open[self.number as usize] = None;
     let instance = matches!(world.files.all[id].kind, Kind::Ring);
     world.files.release(id);
@@ -683,6 +847,12 @@ struct Engine {
   work: VecDeque<u64>,
   /// The completions that did not fit.
   kept: VecDeque<Completion>,
+  /// The completions of the entries of one call.
+  batch: Vec<Completion>,
+  /// How many entries were taken.
+  taken: u64,
+  choices: Choices,
+  rules: Rules,
   /// The descriptor and the mappings that keep it alive.
   holders: u32,
 }
@@ -691,6 +861,8 @@ struct Engine {
 #[derive(Clone, Copy, Debug)]
 struct Request {
   user_data: u64,
+  /// The number that its entry named.
+  fd: RawFd,
   file: usize,
   wanted: Wanted,
   state: State,
@@ -773,6 +945,10 @@ impl Engine {
       next: 0,
       work: VecDeque::new(),
       kept: VecDeque::new(),
+      batch: Vec::new(),
+      taken: 0,
+      choices: Choices::default(),
+      rules: Rules::default(),
       holders: 1,
     };
     for (at, start) in [
@@ -841,6 +1017,12 @@ impl Engine {
       assert!(index < self.submissions, "the array names no entry");
       self.take(files, index);
       self.head = self.head.wrapping_add(1);
+      self.taken += 1;
+    }
+    while !self.batch.is_empty() {
+      let next = self.choices.of(self.batch.len());
+      let completion = self.batch.remove(next);
+      self.post(completion);
     }
     let word = self
       .word(offset::SQ_HEAD)
@@ -876,16 +1058,35 @@ impl Engine {
       let user_data = unsafe { at.cast::<u64>().add(4) };
       // SAFETY: as above.
       let user_data = unsafe { user_data.read() };
-      return self.post(user_data, -Errno::INVAL.raw_os_error());
+      self.batch.push(completed(user_data, Err(Errno::INVAL)));
+      return;
     }
     // SAFETY: the ring wrote the whole entry, and its operation is a known one.
     let entry = unsafe { at.read() };
     let user_data = entry.user_data.u64_();
-    match self.start(files, &entry) {
-      Ok(Some(result)) => self.post(user_data, result),
-      Ok(None) => {}
-      Err(errno) => self.post(user_data, -errno.raw_os_error()),
+    if let Some(result) = self.start(files, &entry).transpose() {
+      self.batch.push(completed(user_data, result));
     }
+  }
+
+  /// The entries that the ring has published and the kernel has not taken: the
+  /// number that each one carries, and the descriptor that it names, if any.
+  fn queued(&self) -> Vec<(u64, Option<RawFd>)> {
+    let Some(block) = &self.entries else {
+      return Vec::new();
+    };
+    let count = self.load(offset::SQ_TAIL).wrapping_sub(self.head);
+    let mut queued = Vec::new();
+    for place in 0..count {
+      let index = self.head.wrapping_add(place) & (self.submissions - 1);
+      // SAFETY: `index` is below the number of entries, all in the block.
+      let at = unsafe { block.at.cast::<io_uring_sqe>().add(index as usize) };
+      // SAFETY: the ring wrote the whole entry before the tail that covers it.
+      let entry = unsafe { at.read() };
+      let names_a_file = matches!(entry.opcode, IoringOp::PollAdd | IoringOp::Recv);
+      queued.push((entry.user_data.u64_(), names_a_file.then_some(entry.fd)));
+    }
+    queued
   }
 
   /// Starts an operation. Returns its result if it is over at once.
@@ -922,6 +1123,7 @@ impl Engine {
           files,
           Request {
             user_data: entry.user_data.u64_(),
+            fd: entry.fd,
             file,
             wanted: Wanted::Ready(with_trouble(events)),
             state: State::Armed,
@@ -934,6 +1136,9 @@ impl Engine {
         }
         fields.nothing_left_over(&["len", "buffer"]);
         let flags = IoringAsyncCancelFlags::from_bits_retain(fields.flags);
+        if self.rules.no_cancel {
+          return Err(Errno::NOENT);
+        }
         if flags == IoringAsyncCancelFlags::ANY {
           return Ok(Some(self.cancel(|_| true) as i32));
         }
@@ -963,6 +1168,7 @@ impl Engine {
           files,
           Request {
             user_data: entry.user_data.u64_(),
+            fd: entry.fd,
             file,
             wanted: Wanted::Bytes {
               into: fields.pointer,
@@ -1023,6 +1229,11 @@ impl Engine {
       }
     } else if let Some(result) = attempt(files, &request) {
       return Some(result);
+    } else if matches!(request.wanted, Wanted::Bytes { .. }) && self.choices.rarely() {
+      // Something has come after the first try, and will be gone when the kernel
+      // tries again.
+      request.state = State::Retried;
+      self.defer(id);
     }
     self.next += 1;
     files.hold(request.file);
@@ -1060,13 +1271,17 @@ impl Engine {
   /// Runs the work that waits for the ring's call. The releases that limit it
   /// run `at_least` items, or a batch if that is more, and leave the rest.
   fn run(&mut self, files: &mut Files, at_least: u32, pass: Pass) {
+    if self.rules.no_deferred_work {
+      return;
+    }
     let at_most = match (self.release.batch, pass) {
       (None, _) => u32::MAX,
       (Some(batch), Pass::BeforeTheWait) => batch.max(at_least),
       (Some(_), Pass::InTheWait) => at_least,
     };
     for _ in 0..at_most {
-      let Some(id) = self.work.pop_front() else {
+      let next = self.choices.of(self.work.len());
+      let Some(id) = self.work.remove(next) else {
         break;
       };
       self.finish(files, id);
@@ -1080,11 +1295,11 @@ impl Engine {
   fn finish(&mut self, files: &mut Files, id: u64) {
     let request = self.requests[&id];
     let result = match request.state {
-      State::Cancelled => Some(-Errno::CANCELED.raw_os_error()),
+      State::Cancelled => Some(Err(Errno::CANCELED)),
       State::Woken(ready) if matches!(request.wanted, Wanted::Ready(_)) => {
-        Some(i32::from(ready.bits()))
+        Some(Ok(i32::from(ready.bits())))
       }
-      State::Woken(_) | State::Retried => attempt(files, &request),
+      State::Woken(_) | State::Retried => attempt(files, &request).map(Ok),
       State::Armed => unreachable!("an armed request has no work"),
     };
     match result {
@@ -1092,7 +1307,7 @@ impl Engine {
         self.requests.remove(&id);
         files.release(request.file);
         self.wake(files);
-        self.post(request.user_data, result);
+        self.post(completed(request.user_data, result));
       }
       None => {
         self.requests.get_mut(&id).expect("still there").state = State::Armed;
@@ -1101,9 +1316,15 @@ impl Engine {
   }
 
   /// Posts a completion, or keeps it while the queue is full.
-  fn post(&mut self, user_data: u64, result: i32) {
-    let completion = Completion::new(user_data, result, IoringCqeFlags::empty());
+  fn post(&mut self, completion: Completion) {
     if !self.kept.is_empty() || self.unread() == self.completions {
+      if self.rules.no_memory {
+        let lost = self
+          .word(offset::CQ_OVERFLOW)
+          .expect("the queues are mapped");
+        lost.store(lost.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        return;
+      }
       self.kept.push_back(completion);
       self.raise(IoringSqFlags::CQ_OVERFLOW);
       return;
@@ -1138,6 +1359,12 @@ impl Engine {
       self.lower(IoringSqFlags::CQ_OVERFLOW);
     }
   }
+}
+
+/// The completion of an entry.
+fn completed(user_data: u64, result: Result<i32, Errno>) -> Completion {
+  let result = result.unwrap_or_else(|errno| -errno.raw_os_error());
+  Completion::new(user_data, result, IoringCqeFlags::empty())
 }
 
 /// `events`, and what a poll reports whether it was asked to or not.
