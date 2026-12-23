@@ -36,6 +36,8 @@ The kernel stands behind a small private trait, with one method for each system 
 
 A simulated kernel only knows what its author believes. So the same scripts run over the simulated kernel and over real ones, and have to see the same. CI does that on the newest releases of every longterm branch of Linux from 6.1 on, in a virtual machine, and on an ARM kernel with 64 KiB pages.
 
+And a server and its clients exchange a million messages, with too few operations, sockets and buffers for all of them, while connections come and go. No byte may change, and after the start neither side may allocate anything.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
