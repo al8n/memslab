@@ -305,13 +305,17 @@ pub struct UnknownSocket;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TurnError {
-  /// The kernel had no memory left, and has lost a completion. From now on
-  /// nobody knows which operations are in flight. The ring does nothing more,
-  /// and every later turn says the same. Dropping it leaks what the kernel may
-  /// still use.
-  #[error("the kernel has lost a completion")]
+  /// The kernel had no memory left, and has lost a completion. Or an earlier call
+  /// to the ring has panicked. From now on nobody knows which operations are in
+  /// flight. The ring does nothing more, and every later turn says the same.
+  /// Dropping it leaks what the kernel may still use.
+  #[error("nobody knows any more what the kernel has")]
   Lost,
-  /// The kernel refused the call. Nothing is lost: the next turn asks again.
+  /// The kernel refused the call.
+  ///
+  /// `EAGAIN` and `ENOMEM` say that it lacked memory. Nothing is lost, and
+  /// another turn asks again. **Every other error is for good:** the next turn
+  /// only gets it once more.
   #[error("the kernel refused to go on: {0}")]
   Refused(Errno),
 }

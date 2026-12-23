@@ -634,4 +634,28 @@ mod leak {
     drop(pool);
     assert_eq!(sim.finish_orphans(), 2);
   }
+
+  /// The caller catches the panic and goes on, and the next methods return. They
+  /// do not make the ring forget what has happened.
+  #[test]
+  fn leak_after_a_panic_that_was_caught() {
+    let (sim, mut ring, pool, _far) = stubborn();
+    sim.rule(|rules| {
+      rules.no_cancel = false;
+      rules.panic = true;
+    });
+    let op = start(&mut ring, Work::Nop, None, 2);
+    let turned = catch_unwind(AssertUnwindSafe(|| ring.turn(Wait::now())));
+    assert!(turned.is_err());
+    sim.rule(|rules| rules.panic = false);
+    let calls = sim.calls(Call::Enter);
+    assert!(ring.cancel(op));
+    assert_eq!(events(&mut ring), NOTHING);
+    assert_eq!(ring.turn(Wait::now()), Err(TurnError::Lost));
+    assert_ne!(ring.finish(Duration::from_secs(1)), 0);
+    drop(ring);
+    assert_eq!(sim.calls(Call::Enter), calls, "it asks for nothing more");
+    drop(pool);
+    assert_eq!(sim.finish_orphans(), 2);
+  }
 }
