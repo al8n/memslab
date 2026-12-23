@@ -1,6 +1,7 @@
-# memslab-uring against liburing in C and four runtimes (`memslab-uring/bench`). On a
-# runner that others use too the numbers are a hint at best, so nothing fails because of
-# them. A run that is started by hand takes longer, and all runtimes.
+# memslab-uring against liburing in C and four runtimes (`memslab-uring/bench`). The
+# instructions and the system calls for a message are counted, and hold anywhere. The
+# times are a hint at best, on a runner that others use too. Nothing fails because of
+# either. A run that is started by hand takes longer for the times.
 name: uring-bench
 
 on:
@@ -28,29 +29,40 @@ jobs:
         working-directory: memslab-uring/bench
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust and liburing
+      - name: Install Rust, liburing and the tools that count
         run: |
           rustup update stable --no-self-update && rustup default stable && rustup component add clippy
           sudo apt-get update
-          sudo apt-get install -y liburing-dev
+          sudo apt-get install -y liburing-dev valgrind strace
       - name: Build memslab's server, the client and the one in C
         run: |
           cargo clippy --release --all-targets -- -D warnings
           cargo build --release
-          cc -O3 -march=native -Wall -Wextra -Werror -o target/echo-c c/echo.c -luring
+          cc -O3 -Wall -Wextra -Werror -o target/echo-c c/echo.c -luring
       - name: Build the runtimes
         # The C code that glommio brings needs `struct open_how` with newer headers.
         env:
           CFLAGS: -include linux/openat2.h
         run: cargo build --release --features runtimes
-      - name: Measure
+      - name: Count the instructions and the calls for a message
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # glommio locks memory for its rings.
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          python3 count.py \
+            c=target/echo-c memslab=target/release/echo-memslab \
+            tokio-uring=target/release/echo-tokio-uring monoio=target/release/echo-monoio \
+            glommio=target/release/echo-glommio compio=target/release/echo-compio \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure the times
+        if: ${{ !cancelled() }}
         env:
           ROUNDS: ${{ github.event_name == 'workflow_dispatch' && '4' || '2' }}
           SECONDS_EACH: ${{ github.event_name == 'workflow_dispatch' && '5' || '2' }}
         run: |
           set -euo pipefail
           lscpu | sed -n '1,25p'
-          # glommio locks memory for its rings.
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           python3 run.py --server-core 0 --client-cores 1,2,3 \
             --rounds "$ROUNDS" --seconds "$SECONDS_EACH" \
