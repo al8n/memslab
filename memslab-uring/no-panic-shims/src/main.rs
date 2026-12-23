@@ -13,6 +13,11 @@
 //! `Ring::new` has no shim. It runs once, at startup, and can panic only where
 //! rustix tests that the kernel has answered with a descriptor or an error.
 //!
+//! LLVM proves it for the copy of each function that this crate gets. So every
+//! function of the ring is generic or `#[inline]` if a shim reaches it, and also
+//! if it can drop a lease: otherwise the ring's crate has the only copy of what
+//! frees a pool, and nobody else sees into that.
+//!
 //! In a debug build the attribute is off, and the binary only runs the shims.
 //!
 //! ```text
@@ -23,17 +28,20 @@
 
 use std::{
   hint::black_box,
+  net::{TcpListener, TcpStream},
   os::fd::{AsRawFd, OwnedFd},
   process::ExitCode,
   time::Duration,
 };
 
-use memslab::{LocalSlabPool, PoolConfig};
+use memslab::{LocalSlabPool, PoolConfig, SizeClass, SlabLease};
 use memslab_uring::{
-  Event, OpId, Refused, ResolvedRing, Ring, RingConfig, RingConfigError, Socket, Unfinished, Wait,
-  Waker,
+  Event, OpId, Refused, ResolvedRing, Ring, RingConfig, RxBuf, Socket, Unfinished, Wait, Waker,
 };
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use rustix::{
+  io::write,
+  net::{AddressFamily, SocketFlags, SocketType, socketpair},
+};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -69,8 +77,8 @@ macro_rules! shims {
 
 shims! {
   /// The configuration's checks, and what follows from them.
-  fn shim_resolve(config: &RingConfig, classes: usize) -> Result<ResolvedRing, RingConfigError> {
-    config.resolve(classes)
+  fn shim_resolve(config: &RingConfig, rx: &LocalSlabPool) -> Option<ResolvedRing> {
+    config.resolve(rx).ok()
   }
 
   fn shim_footprint(ring: &ResolvedRing) -> usize {
@@ -91,6 +99,33 @@ shims! {
     ring.descriptor(socket).map_or(-1, |fd| fd.as_raw_fd())
   }
 
+  fn shim_accept(ring: &mut Ring, listener: Socket, token: u64) -> Option<OpId> {
+    ring.accept(listener, token).ok()
+  }
+
+  fn shim_recv(ring: &mut Ring, socket: Socket, class: SizeClass, token: u64) -> Option<OpId> {
+    ring.recv(socket, class, token).ok()
+  }
+
+  fn shim_recycle(ring: &mut Ring, buf: RxBuf) -> bool {
+    ring.recycle(buf);
+    true
+  }
+
+  fn shim_data(buf: &RxBuf) -> usize {
+    buf.data().len()
+  }
+
+  fn shim_data_mut(buf: &mut RxBuf) -> usize {
+    let bytes = buf.data_mut();
+    bytes.fill(0);
+    bytes.len()
+  }
+
+  fn shim_into_lease(buf: RxBuf) -> SlabLease {
+    buf.into_lease()
+  }
+
   fn shim_close(ring: &mut Ring, socket: Socket, token: u64) -> bool {
     ring.close(socket, token).is_ok()
   }
@@ -103,12 +138,32 @@ shims! {
     ring.turn(wait).is_ok()
   }
 
-  /// The next event, dropped here: 0 for none, 1 for a wake, 2 for a close.
+  /// The next event, dropped here: 0 for none, 1 for a wake, 2 for a close, 3
+  /// for the end of a receive, 4 for bytes, and 5 for an accept.
   fn shim_next_event(ring: &mut Ring) -> u32 {
     match ring.next_event() {
       None => 0,
       Some(Event::Woken) => 1,
-      Some(_) => 2,
+      Some(Event::Closed { .. }) => 2,
+      Some(Event::RecvEnded { .. }) => 3,
+      Some(Event::Received { .. }) => 4,
+      Some(_) => 5,
+    }
+  }
+
+  /// The bytes of the next event, or nothing if it has none.
+  fn shim_received(ring: &mut Ring) -> Option<RxBuf> {
+    match ring.next_event() {
+      Some(Event::Received { buf, .. }) => Some(buf),
+      _ => None,
+    }
+  }
+
+  /// The connection of the next event, or nothing if it has none.
+  fn shim_accepted(ring: &mut Ring) -> Option<Socket> {
+    match ring.next_event() {
+      Some(Event::Accepted { result: Ok((socket, Some(_))), .. }) => Some(socket),
+      _ => None,
     }
   }
 
@@ -180,8 +235,7 @@ impl Tally {
 
 fn call_every_shim(tally: &mut Tally, pool: &LocalSlabPool, ops: u32, sockets: u32) {
   let config = black_box(RingConfig::new(ops, sockets).with_rx(16).with_sq(4));
-  let classes = black_box(pool.classes().len());
-  let sizes = shim_resolve(&config, classes).expect("the numbers fit");
+  let sizes = shim_resolve(&config, black_box(pool)).expect("the numbers fit");
   tally.expect("resolve", sizes.ops() == ops);
   tally.expect("footprint", shim_footprint(&sizes) > 0);
 
@@ -196,8 +250,6 @@ fn call_every_shim(tally: &mut Tally, pool: &LocalSlabPool, ops: u32, sockets: u
   for (&place, token) in places.iter().zip(1..) {
     let place = black_box(place);
     tally.expect("descriptor", shim_descriptor(&ring, place) >= 0);
-    let op = black_box(OpId::__at_the_place_of(place));
-    tally.expect("cancel", !shim_cancel(&mut ring, op));
     tally.expect("close", shim_close(&mut ring, place, token));
     tally.expect("close, again", !shim_close(&mut ring, place, token));
     tally.expect("descriptor, closed", shim_descriptor(&ring, place) < 0);
@@ -228,6 +280,59 @@ fn call_every_shim(tally: &mut Tally, pool: &LocalSlabPool, ops: u32, sockets: u
   tally.expect("drop", shim_drop(ring));
 }
 
+/// The way of a connection: it is accepted, brings bytes, and is closed.
+fn call_every_receiving_shim(tally: &mut Tally, pool: &LocalSlabPool) {
+  let class = black_box(pool.classes().next().expect("a class").0);
+  let config = RingConfig::new(4, 2).with_rx(4);
+  let mut ring = Ring::new(&config, pool).expect("a ring");
+  let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+  let address = listener.local_addr().expect("its address");
+  let listener = shim_adopt(&mut ring, listener.into()).expect("a place");
+  let listener = black_box(listener);
+  tally.expect("accept", shim_accept(&mut ring, listener, 1).is_some());
+  tally.expect(
+    "accept, full",
+    shim_accept(&mut ring, listener, 2).is_none(),
+  );
+  let peer = TcpStream::connect(address).expect("a connection");
+  tally.expect("turn, accepted", shim_turn(&mut ring, Wait::forever()));
+  let socket = shim_accepted(&mut ring).expect("the connection");
+  let socket = black_box(socket);
+
+  let op = shim_recv(&mut ring, socket, class, 3);
+  tally.expect("recv", op.is_some());
+  tally.expect(
+    "recv, again",
+    shim_recv(&mut ring, socket, class, 4).is_none(),
+  );
+  for round in 0..3 {
+    write(&peer, b"some bytes").expect("room for them");
+    tally.expect("turn, received", shim_turn(&mut ring, Wait::forever()));
+    if round == 2 {
+      tally.expect("next event, bytes", shim_next_event(&mut ring) == 4);
+      break;
+    }
+    let mut buf = shim_received(&mut ring).expect("the bytes");
+    tally.expect("data", shim_data(&buf) == 10);
+    tally.expect("data, writable", shim_data_mut(&mut buf) == 10);
+    if round == 0 {
+      tally.expect("recycle", shim_recycle(&mut ring, buf));
+    } else {
+      let lease = shim_into_lease(buf);
+      tally.expect("into lease", lease.data() == [0; 10]);
+    }
+  }
+  let op = black_box(op.expect("the receive"));
+  tally.expect("cancel", shim_cancel(&mut ring, op));
+  tally.expect("turn, cancelled", shim_turn(&mut ring, Wait::forever()));
+  tally.expect("next event, ended", shim_next_event(&mut ring) == 3);
+  tally.expect("cancel, over", !shim_cancel(&mut ring, op));
+  tally.expect(
+    "finish, received",
+    shim_finish(ring, Duration::from_secs(1)),
+  );
+}
+
 fn main() -> ExitCode {
   if std::env::args().nth(1).as_deref() == Some("--list") {
     for name in SHIMS {
@@ -249,6 +354,7 @@ fn main() -> ExitCode {
       call_every_shim(&mut tally, &pool, ops, sockets);
     }
   }
+  call_every_receiving_shim(&mut tally, &pool);
   println!("{} calls, {} wrong", tally.calls, tally.wrong.len());
   if tally.wrong.is_empty() {
     ExitCode::SUCCESS

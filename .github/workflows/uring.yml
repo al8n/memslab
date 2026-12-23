@@ -78,6 +78,9 @@ jobs:
           - ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # A planted defect is to be found, and needs no small example.
+      PROPTEST_MAX_SHRINK_ITERS: 1000
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -97,8 +100,8 @@ jobs:
           log="$(mktemp)"
           cargo test -p memslab-uring --doc 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
-      # Two defects that no memory tool can see, because no memory is touched.
-      # The ring's model reports one, and the simulated kernel the other.
+      # Defects that no memory tool can see, because no memory is touched. The
+      # ring's model reports them, or the simulated kernel does.
       - name: A cancelled operation that goes on (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
@@ -125,6 +128,34 @@ jobs:
         run: >-
           bash ci/must_fail.sh "the slot canary"
           'a_ring_does_what_its_model_expects ... FAILED' 'a completion for nobody'
+          -- cargo test -p memslab-uring --lib
+          -- --exact driver::tests::a_ring_does_what_its_model_expects
+      - name: A buffer that the kernel gets twice (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_twice
+        run: >-
+          bash ci/must_fail.sh "the twice canary"
+          'a_ring_does_what_its_model_expects ... FAILED' 'a buffer is lent twice'
+          -- cargo test -p memslab-uring --lib
+          -- --exact driver::tests::a_ring_does_what_its_model_expects
+      - name: A Unix socket whose end is never found (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_end
+        run: >-
+          bash ci/must_fail.sh "the end canary"
+          'a_ring_does_what_its_model_expects ... FAILED'
+          'nothing would ever end this wait'
+          -- cargo test -p memslab-uring --lib
+          -- --exact driver::tests::a_ring_does_what_its_model_expects
+      - name: A buffer that counts as unused after an error (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_error
+        run: >-
+          bash ci/must_fail.sh "the error canary"
+          'a_ring_does_what_its_model_expects ... FAILED' 'a buffer is lent twice'
           -- cargo test -p memslab-uring --lib
           -- --exact driver::tests::a_ring_does_what_its_model_expects
 
@@ -252,6 +283,15 @@ jobs:
           'Undefined Behavior' 'Data race detected'
           -- cargo miri test -p memslab-uring --lib
           -- --exact instance::tests::a_kernel_on_another_thread_sees_whole_entries
+      - name: A buffer lent without release (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_tail
+        run: >-
+          bash ci/must_fail.sh "the buffers' tail canary under miri"
+          'Undefined Behavior' 'Data race detected'
+          -- cargo miri test -p memslab-uring --lib
+          -- --exact buffers::tests::a_kernel_on_another_thread_sees_whole_entries
       # The ways on which a ring leaks what the kernel still uses. The simulated
       # kernel then writes there, which it could not if the ring had freed it.
       - name: The leak paths
@@ -274,6 +314,15 @@ jobs:
           'Undefined Behavior' 'has been freed'
           -- cargo miri test -p memslab-uring --lib
           -- --exact driver::tests::leak::leak_what_the_kernel_still_uses
+      - name: A drop that frees the buffers that the kernel has (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests --cfg memslab_uring_canary_drop
+        run: >-
+          bash ci/must_fail.sh "the drop canary with buffers, under miri"
+          'Undefined Behavior' 'has been freed'
+          -- cargo miri test -p memslab-uring --lib
+          -- --exact driver::tests::leak::leak_the_buffers_and_the_fields_that_the_kernel_has
 
   # The sanitizers. They need the standard library built with them, all but
   # AddressSanitizer.
@@ -311,6 +360,15 @@ jobs:
           'WARNING: ThreadSanitizer: data race'
           -- cargo -Zbuild-std test -p memslab-uring --lib --target x86_64-unknown-linux-gnu
           -- --exact instance::tests::a_kernel_on_another_thread_sees_whole_entries
+      - name: A buffer lent without release, under ThreadSanitizer (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=thread --cfg rustix_use_libc --cfg memslab_uring_canary_tail
+        run: >-
+          bash ci/must_fail.sh "the buffers' tail canary under ThreadSanitizer"
+          'WARNING: ThreadSanitizer: data race'
+          -- cargo -Zbuild-std test -p memslab-uring --lib --target x86_64-unknown-linux-gnu
+          -- --exact buffers::tests::a_kernel_on_another_thread_sees_whole_entries
       - name: AddressSanitizer, with leak detection
         if: ${{ !cancelled() }}
         shell: bash
@@ -331,6 +389,17 @@ jobs:
           log="$(mktemp)"
           cargo -Zbuild-std test -p memslab-uring --lib --target "$TARGET" 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      - name: A whole slot that counts as written, under MemorySanitizer (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: >-
+            -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_msan
+            --cfg memslab_uring_canary_length
+        run: >-
+          bash ci/must_fail.sh "the length canary under MemorySanitizer"
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo -Zbuild-std test -p memslab-uring --lib --target x86_64-unknown-linux-gnu
+          -- --exact driver::tests::a_receive_brings_everything_and_then_the_end
 
   # The model of the ring, under AddressSanitizer. The bytes choose what the ring
   # is asked for and what the simulated kernel does.
@@ -424,11 +493,13 @@ jobs:
       - name: Keep the optimized code behind a failed proof
         if: failure()
         run: |
-          cargo rustc --release -p uring-no-panic-shims \
-            --config 'profile.release.package.uring-no-panic-shims.codegen-units=1' \
-            -- --emit=llvm-ir || true
           mkdir -p "$RUNNER_TEMP/llvm-ir"
-          find target/release -name '*.ll' -exec cp {} "$RUNNER_TEMP/llvm-ir/" \;
+          for lto in false fat; do
+            CARGO_PROFILE_RELEASE_LTO="$lto" cargo rustc --release -p uring-no-panic-shims \
+              --config 'profile.release.package.uring-no-panic-shims.codegen-units=1' \
+              -- --emit=llvm-ir || true
+            find target/release -name '*.ll' -exec mv {} "$RUNNER_TEMP/llvm-ir/lto-$lto.ll" \;
+          done
       - name: Upload it
         if: failure()
         uses: actions/upload-artifact@v7
