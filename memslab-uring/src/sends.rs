@@ -4,8 +4,9 @@
 //! that it is asked for until its last event. The kernel reads them for as long as
 //! the operation has an entry. They lie on the heap or in a slot of a pool, so
 //! they stay where they are when the table is touched, and nobody writes to them.
+//! Only bytes that are shared have other readers.
 
-use memslab::SlabLease;
+use memslab::{SharedLease, SlabLease};
 
 use crate::{
   error::OutOfMemory,
@@ -24,6 +25,11 @@ pub enum TxBuf {
   /// A lease of a pool, whose data is sent. [`Event::Sent`](crate::Event::Sent)
   /// gives it back.
   Lease(SlabLease),
+  /// One of the readers of a lease that was
+  /// [shared](memslab::SlabLease::into_shared): so one message goes to many
+  /// connections, with a clone for each. [`Event::Sent`](crate::Event::Sent) gives
+  /// it back, and the slot returns to its pool with the last of them.
+  Shared(SharedLease),
   /// A buffer that was received. When its bytes are sent, the ring
   /// [recycles](crate::Ring::recycle) it, and gives nothing back.
   Received(RxBuf),
@@ -38,6 +44,7 @@ impl TxBuf {
   pub fn data(&self) -> &[u8] {
     match self {
       Self::Lease(lease) => lease.data(),
+      Self::Shared(lease) => lease.data(),
       Self::Received(buf) => buf.data(),
       Self::Vec(vec) => vec,
     }
@@ -48,6 +55,13 @@ impl From<SlabLease> for TxBuf {
   #[inline]
   fn from(lease: SlabLease) -> Self {
     Self::Lease(lease)
+  }
+}
+
+impl From<SharedLease> for TxBuf {
+  #[inline]
+  fn from(lease: SharedLease) -> Self {
+    Self::Shared(lease)
   }
 }
 

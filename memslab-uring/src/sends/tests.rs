@@ -22,9 +22,15 @@ fn lease(bytes: &[u8]) -> SlabLease {
 fn a_send_goes_on_where_the_kernel_has_stopped() {
   let mut consumed = lease(b"xx0123456789");
   consumed.consume(2).unwrap();
+  let shared = lease(b"0123456789").into_shared().unwrap();
   let received = RxBuf::new(lease(b"0123456789"), 0);
   let vec = b"0123456789".to_vec();
-  for bytes in [consumed.into(), received.into(), TxBuf::from(vec)] {
+  for bytes in [
+    consumed.into(),
+    shared.into(),
+    received.into(),
+    TxBuf::from(vec),
+  ] {
     assert_eq!(bytes.data(), b"0123456789");
     // The bytes stay where they are when their owner moves.
     let start = bytes.data().as_ptr();
