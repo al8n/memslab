@@ -105,7 +105,7 @@ pub use scratch::{ScratchGuard, ScratchScope, ScratchSlab};
 pub use slab::__build_arenas_and_drop;
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-pub use slab::{ClassStats, LocalSlabPool, SlabLease, Trimmed};
+pub use slab::{ClassStats, LocalSlabPool, SharedLease, SlabLease, Trimmed};
 pub use traits::{BufLease, BufPool};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]

@@ -34,3 +34,26 @@ fn leak_forgotten_lease_keeps_its_arena() {
   let read = unsafe { slice::from_raw_parts(start, 64) };
   assert!(read.iter().all(|&byte| byte == 0x77));
 }
+
+/// A forgotten share counts for good. So its slot never goes back, whoever else
+/// has let go of it, and stays readable after every pool handle is gone.
+#[test]
+fn leak_forgotten_share_keeps_its_slot() {
+  let pool = LocalSlabPool::new(PoolConfig::new()).expect("the default pool builds");
+  let class = pool.class_for(64).expect("a class of such slots");
+  let mut lease = pool.checkout_slot(class).expect("a free slot");
+  lease
+    .extend_from_slice(&[0x77; 64])
+    .expect("64 bytes fit the slot");
+  let shared = lease.into_shared().expect("a lease of a slot");
+  let free = pool.stats(class).expect("the class").free();
+  let start = shared.data().as_ptr();
+  mem::forget(shared.clone());
+  drop(shared);
+  assert_eq!(pool.stats(class).expect("the class").free(), free);
+  drop(pool);
+  // SAFETY: the forgotten share's `Rc` keeps its arena allocated, and
+  // `[start, start + 64)` are the bytes that were shared, which nobody writes to.
+  let read = unsafe { slice::from_raw_parts(start, 64) };
+  assert!(read.iter().all(|&byte| byte == 0x77));
+}

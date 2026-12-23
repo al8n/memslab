@@ -62,6 +62,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(memslab_canary_cross_slot)',
   'cfg(memslab_canary_alias)',
   'cfg(memslab_canary_reuse)',
+  'cfg(memslab_canary_share)',
   # The arenas come from the global allocator on Linux too, as they do
   # everywhere else, so that CI's memory tools also run over that code there.
   'cfg(memslab_heap_arenas)',

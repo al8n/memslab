@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use std::vec::Vec;
 
 use super::{Arena, Arenas, Residency, Slot, memory};
@@ -464,6 +465,8 @@ fn footprint_is_what_the_arenas_take() {
       .flatten()
       .map(|arena| arena.memory.len() + arena.free.capacity() * size_of::<u16>())
       .sum();
+    let counts = arenas.counts.iter().map(Vec::capacity).sum::<usize>();
+    let taken = taken + counts * size_of::<u32>();
     assert_eq!(Arenas::footprint(&config), taken, "{classes:?}");
   }
 }
@@ -477,8 +480,111 @@ fn footprint_counts_whole_pages() {
   );
   assert_eq!(
     Arenas::footprint(&config),
-    65_536 + 2 * 65_536 + (3 + 2) * size_of::<u16>()
+    65_536 + 2 * 65_536 + (3 + 2) * (size_of::<u16>() + size_of::<u32>())
   );
+}
+
+fn c0() -> SizeClass {
+  SizeClass::new(0).unwrap()
+}
+
+/// The arena of two slots of a pool that has one class, and the pool's arenas.
+fn two_slots() -> Arenas {
+  Arenas::new(&resolved(&[ClassSpec::new(4096, 2)], 4096)).unwrap()
+}
+
+/// Takes a slot of class 0.
+fn take(arenas: &Arenas) -> Slot {
+  arenas.get(c0()).unwrap().pop().unwrap()
+}
+
+/// Gives a slot of class 0 back.
+fn give(arenas: &Arenas, slot: Slot) {
+  arenas.get(c0()).unwrap().push(slot);
+}
+
+/// How many `Share`s each slot of class 0 has.
+fn counts(arenas: &Arenas) -> Vec<u32> {
+  arenas.counts[0].iter().map(Cell::get).collect()
+}
+
+/// I5: the last share is the slot again, and the slot is out until then.
+#[test]
+fn the_last_share_is_the_slot_again() {
+  let arenas = two_slots();
+  let slot = take(&arenas);
+  let place = (slot.ptr(), slot.len(), slot.id());
+  let Ok(first) = arenas.share(slot, c0()) else {
+    panic!("a slot of this pool");
+  };
+  assert_eq!((first.ptr(), first.id()), (place.0, (c0(), place.2)));
+  assert_eq!(counts(&arenas), [1, 0]);
+  let second = arenas.share_again(&first).unwrap();
+  let third = arenas.share_again(&second).unwrap();
+  assert_eq!(counts(&arenas), [3, 0]);
+  assert!(arenas.unshare(first).is_none());
+  assert!(arenas.unshare(third).is_none());
+  assert_eq!(counts(&arenas), [1, 0]);
+  let (slot, class) = arenas.unshare(second).unwrap();
+  assert_eq!((slot.ptr(), slot.len(), slot.id()), place);
+  assert_eq!((class, counts(&arenas)), (c0(), Vec::from([0, 0])));
+  give(&arenas, slot);
+  assert!(arenas.get(c0()).unwrap().is_full());
+}
+
+/// I5: a count that has come to its end moves no more, so the slot never comes
+/// back.
+#[test]
+fn a_full_count_stays_full() {
+  let arenas = two_slots();
+  let Ok(first) = arenas.share(take(&arenas), c0()) else {
+    panic!("a slot of this pool");
+  };
+  arenas.counts[0][0].set(u32::MAX - 1);
+  let second = arenas.share_again(&first).unwrap();
+  assert_eq!(counts(&arenas), [u32::MAX, 0]);
+  let third = arenas.share_again(&first).unwrap();
+  assert_eq!(counts(&arenas), [u32::MAX, 0]);
+  for share in [second, third] {
+    assert!(arenas.unshare(share).is_none());
+    assert_eq!(counts(&arenas), [u32::MAX, 0]);
+  }
+  // By hand, so that the arena is freed when it drops.
+  arenas.counts[0][0].set(1);
+  let (slot, _) = arenas.unshare(first).unwrap();
+  give(&arenas, slot);
+}
+
+/// A slot is found by its address, so a count of another pool is never touched.
+#[test]
+fn a_share_of_another_pool_is_none_of_this_one() {
+  let (x, y) = (two_slots(), two_slots());
+  let (Ok(ours), Err(theirs)) = (x.share(take(&x), c0()), x.share(take(&y), c0())) else {
+    panic!("only its own slot");
+  };
+  let Ok(theirs) = y.share(theirs, c0()) else {
+    panic!("its own slot");
+  };
+  // Both have the id 0, and `x` counts one share of it.
+  let another = y.share_again(&theirs).unwrap();
+  assert!(x.share_again(&theirs).is_none());
+  assert!(x.unshare(another).is_none());
+  assert_eq!(
+    (counts(&x), counts(&y)),
+    (Vec::from([1, 0]), Vec::from([2, 0]))
+  );
+  // A class that a pool does not have, or another one.
+  let none = SizeClass::new(1).unwrap();
+  let Err(slot) = x.share(take(&x), none) else {
+    panic!("there is one class");
+  };
+  give(&x, slot);
+  // By hand: `another` is gone.
+  y.counts[0][0].set(1);
+  for (arenas, share) in [(&x, ours), (&y, theirs)] {
+    let (slot, _) = arenas.unshare(share).unwrap();
+    give(arenas, slot);
+  }
 }
 
 /// U2's leak branch (§3.3): an arena dropped while one of its `Slot`s is out is

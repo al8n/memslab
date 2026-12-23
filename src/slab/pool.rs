@@ -310,9 +310,10 @@ fn oversize(inner: &Rc<PoolInner>, min_len: usize) -> Result<HeapParts, Checkout
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 impl ResolvedConfig {
   /// The memory that a pool of this configuration takes, in bytes: its arenas,
-  /// in whole pages, their free stacks, and the block that its handles and
-  /// leases share. A pool takes all of it when it is built, and no more later,
-  /// but for the heap leases that its [`HeapFallback`] allows.
+  /// in whole pages, their free stacks, a count of readers for each slot, and the
+  /// block that its handles and leases share. A pool takes all of it when it is
+  /// built, and no more later, but for the heap leases that its [`HeapFallback`]
+  /// allows.
   ///
   /// So a program can add up what its pools need, and refuse to start when that
   /// is too much.

@@ -31,7 +31,8 @@ slab::arena
 
 # The slab lease's window: the slot or heap buffer it owns (U0), the window's
 # pointers and slices (U4a, U4 to U8), the heap buffer's `from_raw_parts`
-# (U9), and the `commit` implementations (U11).
+# (U9), and the `commit` implementations (U11). Its child `slab::lease::shared`
+# reads a slot that several share (U20, U21).
 slab::lease
 
 # What the pool tells a memory tool, compiled only under the cfgs of CI's tool
