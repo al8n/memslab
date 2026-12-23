@@ -3,13 +3,16 @@
 use core::mem::size_of;
 use std::os::fd::OwnedFd;
 
+use memslab::LocalSlabPool;
 use rustix::io_uring::io_uring_sqe;
 
 use crate::{
+  addresses::Addresses,
   driver::RESERVED,
   error::{RingConfigError, TooManyCompletions},
+  groups::Groups,
   instance::Sizes,
-  ops::Op,
+  ops::{Key, Op},
   queue::Completion,
   sockets::Place,
 };
@@ -102,8 +105,8 @@ impl RingConfig {
     self.rx
   }
 
-  /// Checks the numbers, and derives the rest, for a receive pool with
-  /// `classes` size classes. It creates nothing.
+  /// Checks the numbers, and derives the rest, for a ring that receives into
+  /// slots of `rx`. It creates nothing.
   ///
   /// # Errors
   ///
@@ -111,12 +114,21 @@ impl RingConfig {
   /// kernel's largest completion queue together
   /// ([`RingConfigError::Completions`]), which allows about 32,000 connections.
   #[inline]
-  pub const fn resolve(&self, classes: usize) -> Result<ResolvedRing, RingConfigError> {
+  pub fn resolve(&self, rx: &LocalSlabPool) -> Result<ResolvedRing, RingConfigError> {
+    self.resolve_for(rx.classes().len())
+  }
+
+  /// The same, for a receive pool with so many size classes.
+  #[inline]
+  pub(crate) const fn resolve_for(&self, classes: usize) -> Result<ResolvedRing, RingConfigError> {
     if self.ops == 0 {
       return Err(RingConfigError::NoOps);
     }
     if self.sockets == 0 {
       return Err(RingConfigError::NoSockets);
+    }
+    if self.sockets > Key::SLOTS {
+      return Err(RingConfigError::TooManySockets(self.sockets));
     }
     if !self.rx.is_power_of_two() || self.rx > MAX_RX {
       return Err(RingConfigError::Rx(self.rx));
@@ -148,6 +160,8 @@ impl RingConfig {
     Ok(ResolvedRing {
       ops: self.ops,
       sockets: self.sockets,
+      rx: self.rx,
+      classes,
       sizes: Sizes {
         submissions,
         completions: if completions < submissions {
@@ -166,6 +180,9 @@ impl RingConfig {
 pub struct ResolvedRing {
   ops: u32,
   sockets: u32,
+  rx: u32,
+  /// How many size classes the receive pool has.
+  classes: usize,
   sizes: Sizes,
   /// The most completions that can wait to be read.
   waiting: u32,
@@ -182,6 +199,12 @@ impl ResolvedRing {
   #[inline]
   pub const fn sockets(&self) -> u32 {
     self.sockets
+  }
+
+  /// The receive buffers that each size class lends to the kernel.
+  #[inline]
+  pub const fn rx(&self) -> u32 {
+    self.rx
   }
 
   /// The length of the submission queue.
@@ -208,16 +231,18 @@ impl ResolvedRing {
     self.waiting
   }
 
-  /// The memory that the ring's two tables and two queues take, in bytes.
+  /// The memory that the ring's tables and queues take, in bytes.
   ///
-  /// The receive buffers belong to the pool, and count there. The kernel rounds
-  /// the queues up to whole pages, and keeps a record of its own for each
-  /// operation in flight. Neither is counted.
+  /// The receive buffers belong to the pool, and count there. The queues, and
+  /// the memory in which buffers are lent, are rounded up to whole pages, and the
+  /// kernel keeps a record of its own for each operation in flight. Neither is
+  /// counted.
   #[inline]
   pub fn footprint(&self) -> usize {
     let bytes = |count: u32, size: usize| (count as usize).saturating_mul(size);
-    bytes(self.ops, size_of::<Op>())
+    bytes(self.ops, size_of::<Op>().saturating_add(Addresses::FIELD))
       .saturating_add(bytes(self.sockets, size_of::<Place<OwnedFd>>()))
+      .saturating_add(bytes(self.rx, Groups::PLACE).saturating_mul(self.classes))
       .saturating_add(bytes(self.sizes.submissions, size_of::<io_uring_sqe>()))
       .saturating_add(bytes(self.sizes.completions, size_of::<Completion>()))
   }
