@@ -64,6 +64,14 @@ jobs:
           msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("memslab-uring/Cargo.toml", "rb"))["package"]["rust-version"])')"
           rustup toolchain install "$msrv" --profile minimal --no-self-update
           cargo +"$msrv" build -p memslab-uring
+      # The kernel's structures have other sizes and holes there. A library needs no
+      # linker, so nothing more is to be installed.
+      - name: Build for 32 bits, and for a machine that has its bytes the other way round
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          rustup target add i686-unknown-linux-gnu s390x-unknown-linux-gnu
+          cargo build -p memslab-uring --target i686-unknown-linux-gnu
+          cargo build -p memslab-uring --target s390x-unknown-linux-gnu
       - name: Where `unsafe` may be written
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: python3 ci/unsafe_check.py --crate memslab-uring --workflow .github/workflows/uring.yml
