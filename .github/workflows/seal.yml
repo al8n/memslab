@@ -1,0 +1,72 @@
+# The crate `memslab-seal`, an allocator that a thread can seal. It depends on nothing,
+# and nothing in memslab depends on it but tests. `ci.yml` checks its format.
+name: seal
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - 'memslab-seal/**'
+      - 'Cargo.toml'
+      - '.github/workflows/seal.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 0
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its
+  # own verdict. `ci.yml` says why both halves are needed.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  seal:
+    name: seal (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: cargo clippy -p memslab-seal --all-targets
+        run: cargo clippy -p memslab-seal --all-targets -- -D warnings
+      - name: cargo doc -p memslab-seal
+        if: ${{ !cancelled() }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc -p memslab-seal --no-deps
+      - name: cargo test -p memslab-seal
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p memslab-seal --tests 2>&1 | tee "$log"
+          cargo test -p memslab-seal --doc 2>&1 | tee -a "$log"
+          cargo test -p memslab-seal --tests --release 2>&1 | tee -a "$log"
+          grep -q "an_allocation_can_end_the_process ... ok" "$log"
+      - name: Build with the toolchain `rust-version` names
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("memslab-seal/Cargo.toml", "rb"))["package"]["rust-version"])')"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo +"$msrv" build -p memslab-seal
+      - name: cargo miri test -p memslab-seal
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          cargo +nightly miri test -p memslab-seal --tests
