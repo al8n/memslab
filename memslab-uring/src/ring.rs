@@ -536,6 +536,9 @@ impl Ring {
   /// [`cancel`](Self::cancel) does. Another one hands over what has come, and finds
   /// the end behind it.
   ///
+  /// It is for a connection that is there. To give up a connect that is still under
+  /// way, close the socket.
+  ///
   /// # Errors
   ///
   /// [`ShutdownError::UnknownSocket`] if the handle names no open socket of this
