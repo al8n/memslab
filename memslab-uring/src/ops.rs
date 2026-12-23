@@ -4,74 +4,112 @@
 //! is handed out:
 //!
 //! ```text
-//!          its entry is written          its last completion is read
-//! Queued ────────────────────────▶ InKernel ────────────────────────▶ Free
-//!  │  ▲                               │
-//!  │  └───────────────────────────────┘
-//!  │            it goes on
-//!  │
-//!  │ cancelled                  its event is handed out
-//!  └───────────▶ Ended ─────────────────────────────────────────────▶ Free
+//!             its entry is written       its last completion is read
+//!    Queued ──────────────────────▶ InKernel ─────────────────────▶ Free
+//!     │  ▲ ▲                          │ │ │
+//!     │  │ └──────────────────────────┘ │ └─────────────┐
+//!     │  │        it goes on            │               │ that brings
+//!     │  │ a buffer                     │ no buffer     │ something, and
+//!     │  │ may be there                 ▼ is left       │ it is marked
+//!     │  └───────────────────────── Waiting             │
+//!     │                                 │               │
+//!     │ marked                   marked │               │
+//!     └───────────────────────▶ Ended ◀─┴───────────────┘
+//!                                 │
+//!                                 └──────────────────────────────▶ Free
+//!                                      its last event is handed out
 //! ```
 //!
 //! - **One entry at a time.** A slot has at most one entry in the kernel, taken
 //!   or still in the queue of submissions. The next one is written only after
-//!   the last completion of the one before was read.
+//!   the last completion of the one before was read, and has a number of its own.
+//!   So whatever comes for an earlier entry names nobody.
 //! - **Only the last completion ends it.** An operation whose entry is in the
 //!   kernel ends with that entry's last completion, and in no other way. What
-//!   the entry names stays in the slot until then.
+//!   the entry names stays where it is until then.
 //! - **A marked operation never goes on.** A cancel marks it, and so does the
 //!   close of its socket. Whatever its completion says, it is not written again.
 
+use memslab::MAX_CLASSES;
+#[cfg(any(test, memslab_uring_sim))]
 use memslab::SlabLease;
+#[cfg(any(test, memslab_uring_sim))]
 use rustix::event::PollFlags;
 
 use crate::{
   error::OutOfMemory,
   list::{Link, List, NONE},
-  table::reserve,
+  table::{Held, reserve},
 };
 
-/// Which slot, and which of its tenants.
+/// Which slot, and which of its tenants, or of their entries: the slot's index in
+/// the lower bits, and a generation above it, which moves on with every entry that
+/// is over and every tenant that leaves.
 ///
-/// The generation moves on when a tenant leaves. So a completion or a handle of
-/// an earlier one names nobody.
+/// So what names an earlier one names nobody. The generation has 47 bits. Even a
+/// slot that moves on every microsecond needs four years to come back to the same
+/// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Key {
-  pub(crate) index: u32,
-  pub(crate) generation: u32,
-}
+pub(crate) struct Key(u64);
 
 impl Key {
+  /// How many bits the index has.
+  const INDEX: u32 = 17;
+  /// How many slots a table can have.
+  pub(crate) const SLOTS: u32 = 1 << Self::INDEX;
+
+  /// The first one of the slot at `index`, which is below
+  /// [`SLOTS`](Self::SLOTS).
+  #[inline]
+  pub(crate) const fn first(index: u32) -> Self {
+    Self(index as u64)
+  }
+
+  /// The slot.
+  #[inline]
+  pub(crate) const fn index(self) -> u32 {
+    self.0 as u32 & (Self::SLOTS - 1)
+  }
+
+  /// The slot's next one. After the last generation comes the first.
+  #[inline]
+  pub(crate) const fn next(self) -> Self {
+    Self(self.0.wrapping_add(Self::SLOTS as u64))
+  }
+
   /// The number that the slot's entry carries.
   #[inline]
   pub(crate) const fn pack(self) -> u64 {
-    ((self.generation as u64) << 32) | self.index as u64
+    self.0
   }
 
   /// The key in a number that came back from the kernel.
   #[inline]
   pub(crate) const fn unpack(number: u64) -> Self {
-    Self {
-      index: number as u32,
-      generation: (number >> 32) as u32,
-    }
+    Self(number)
   }
 }
 
 /// What an operation does, and so what its entry says.
+///
+/// The tests have a few more, the trials: they need no pool, and show what
+/// becomes of each single entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-  not(any(test, memslab_uring_sim)),
-  expect(dead_code, reason = "so far only the tests start operations")
-)]
 pub(crate) enum Work {
+  /// Receives from its socket, again and again, into the buffers of `group`.
+  Recv { group: u8 },
+  /// Accepts one connection from its socket, a listener. The new socket has its
+  /// `place` in the socket table already.
+  Accept { place: u32 },
   /// Nothing.
+  #[cfg(any(test, memslab_uring_sim))]
   Nop,
   /// Waits until its socket is ready for `events`. A `standing` one goes on
   /// after each time, until it is cancelled.
+  #[cfg(any(test, memslab_uring_sim))]
   Poll { events: PollFlags, standing: bool },
   /// Reads once from its socket into its lease.
+  #[cfg(any(test, memslab_uring_sim))]
   Read,
 }
 
@@ -84,7 +122,9 @@ pub(crate) enum State {
   Queued,
   /// Its entry is in the kernel, or on the way there.
   InKernel,
-  /// It was cancelled while it had no entry. Its event waits to be read.
+  /// It is a receive, and its group has no buffer for it.
+  Waiting,
+  /// It is over, and its last event waits to be read. No completion brings that.
   Ended,
 }
 
@@ -102,7 +142,11 @@ enum Cancel {
 /// One slot.
 #[derive(Debug)]
 pub(crate) struct Op {
-  generation: u32,
+  /// The key of its tenant, or of the last one. A handle names it.
+  key: Key,
+  /// The number of its entry, or of the next one that it will have. It is later
+  /// than every key and every number that the slot had before.
+  entry: Key,
   state: State,
   marked: bool,
   cancel: Cancel,
@@ -111,24 +155,40 @@ pub(crate) struct Op {
   socket: u32,
   /// The caller's own number.
   token: u64,
+  /// How often in a row its entry has ended for no good reason, and without a
+  /// byte.
+  failures: u8,
   /// The memory that its entry names.
+  #[cfg(any(test, memslab_uring_sim))]
   lease: Option<SlabLease>,
   /// Its neighbours in the one list that it is in: of the free slots, of the
-  /// entries to write, of the cancels to write, or of the events to read.
+  /// entries to write, of the cancels to write, of the receives that wait for a
+  /// buffer, or of the events to read.
   queue: Link,
   /// Its neighbours among the operations of its socket.
   siblings: Link,
 }
 
 impl Op {
+  #[cfg(any(test, memslab_uring_sim))]
+  pub(crate) const fn key(&self) -> Key {
+    self.key
+  }
+
   #[inline]
-  pub(crate) const fn state(&self) -> State {
-    self.state
+  pub(crate) const fn entry(&self) -> Key {
+    self.entry
   }
 
   #[inline]
   pub(crate) const fn marked(&self) -> bool {
     self.marked
+  }
+
+  /// Whether the kernel was asked to cancel its entry.
+  #[inline]
+  pub(crate) const fn cancel_is_sent(&self) -> bool {
+    matches!(self.cancel, Cancel::Sent)
   }
 
   #[inline]
@@ -146,7 +206,7 @@ impl Op {
     self.token
   }
 
-  #[inline]
+  #[cfg(any(test, memslab_uring_sim))]
   pub(crate) fn lease_mut(&mut self) -> Option<&mut SlabLease> {
     self.lease.as_mut()
   }
@@ -167,23 +227,24 @@ fn siblings(op: &mut Op) -> &mut Link {
 pub(crate) struct Over {
   pub(crate) work: Work,
   pub(crate) token: u64,
+  #[cfg(any(test, memslab_uring_sim))]
   pub(crate) lease: Option<SlabLease>,
 }
 
 /// The slots, and the lists that run through them.
-///
-/// While the table is [held](Self::hold), dropping it frees nothing, because the
-/// kernel may still use what an operation in flight has named.
 #[derive(Debug)]
 pub(crate) struct OpTable {
-  slots: Vec<Op>,
+  slots: Held<Op>,
   /// The slots without a tenant. The last to become free is the first to be
   /// used again, while the cache still has it.
   free: List,
   to_submit: List,
   to_cancel: List,
+  /// The receives that wait for a buffer, for each group, the oldest first.
+  waiting: [List; MAX_CLASSES],
+  /// How many wait in all of them.
+  all_waiting: u32,
   ended: List,
-  held: bool,
 }
 
 impl OpTable {
@@ -197,13 +258,17 @@ impl OpTable {
         break;
       }
       slots.push(Op {
-        generation: 0,
+        key: Key::first(index),
+        entry: Key::first(index),
         state: State::Free,
         marked: false,
         cancel: Cancel::No,
-        work: Work::Nop,
+        // Nobody asks what a slot without a tenant does.
+        work: Work::Recv { group: 0 },
         socket: NONE,
         token: 0,
+        failures: 0,
+        #[cfg(any(test, memslab_uring_sim))]
         lease: None,
         queue: Link::NONE,
         siblings: Link::NONE,
@@ -211,20 +276,21 @@ impl OpTable {
       free.push(&mut slots, index, queue);
     }
     Ok(Self {
-      slots,
+      slots: Held::new(slots),
       free,
       to_submit: List::EMPTY,
       to_cancel: List::EMPTY,
+      waiting: [List::EMPTY; MAX_CLASSES],
+      all_waiting: 0,
       ended: List::EMPTY,
-      held: false,
     })
   }
 
   /// Says whether the kernel may use what the operations name. If it may, a
   /// drop leaks the table with all that is in it.
   #[inline]
-  pub(crate) fn hold(&mut self, held: bool) {
-    self.held = held;
+  pub(crate) const fn hold(&mut self, held: bool) {
+    self.slots.hold(held);
   }
 
   /// How many slots there are.
@@ -243,28 +309,26 @@ impl OpTable {
   #[inline]
   pub(crate) fn get(&self, key: Key) -> Option<&Op> {
     self
-      .at(key.index)
-      .filter(|op| op.generation == key.generation && op.state != State::Free)
+      .at(key.index())
+      .filter(|op| op.key == key && op.state != State::Free)
   }
 
+  /// The operation whose entry in the kernel has this `number`.
   #[inline]
+  pub(crate) fn with_entry(&self, number: Key) -> Option<&Op> {
+    self
+      .at(number.index())
+      .filter(|op| op.entry == number && op.state == State::InKernel)
+  }
+
+  #[cfg(any(test, memslab_uring_sim))]
   pub(crate) fn at_mut(&mut self, index: u32) -> Option<&mut Op> {
     self.slots.get_mut(index as usize)
   }
 
-  /// The key of the tenant at `index`.
-  #[inline]
-  pub(crate) fn key(&self, index: u32) -> Option<Key> {
-    self.at(index).map(|op| Key {
-      index,
-      generation: op.generation,
-    })
-  }
-
-  /// Gives an operation a slot. The next turn writes its entry.
+  /// Gives an operation a slot, if one is free. The next turn writes its entry.
   ///
   /// It joins `of_socket`, the operations of its socket, if it has one.
-  /// Without a free slot it returns the lease.
   #[inline]
   pub(crate) fn start(
     &mut self,
@@ -272,28 +336,32 @@ impl OpTable {
     socket: u32,
     of_socket: Option<&mut List>,
     token: u64,
-    lease: Option<SlabLease>,
-  ) -> Result<Key, Option<SlabLease>> {
-    let Some(index) = self.free.first() else {
-      return Err(lease);
-    };
+  ) -> Option<Key> {
+    let index = self.free.first()?;
     self.free.remove(&mut self.slots, index, queue);
-    let Some(op) = self.slots.get_mut(index as usize) else {
-      return Err(lease);
-    };
+    let op = self.slots.get_mut(index as usize)?;
+    op.key = op.entry;
     op.state = State::Queued;
     op.marked = false;
     op.cancel = Cancel::No;
     op.work = work;
     op.socket = socket;
     op.token = token;
-    op.lease = lease;
-    let generation = op.generation;
+    op.failures = 0;
+    let key = op.key;
     if let Some(list) = of_socket {
       list.push(&mut self.slots, index, siblings);
     }
     self.to_submit.push(&mut self.slots, index, queue);
-    Ok(Key { index, generation })
+    Some(key)
+  }
+
+  /// Gives the operation at `index` the memory that its entry is to name.
+  #[cfg(any(test, memslab_uring_sim))]
+  pub(crate) fn give(&mut self, index: u32, lease: Option<SlabLease>) {
+    if let Some(op) = self.slots.get_mut(index as usize) {
+      op.lease = lease;
+    }
   }
 
   /// The next operation whose entry is to be written.
@@ -311,8 +379,17 @@ impl OpTable {
     }
   }
 
-  /// The operation at `index` goes on: its last completion was read, and the
-  /// next turn writes another entry for it.
+  /// The last completion of the entry of the operation at `index` was read. So its
+  /// number names nobody from now on.
+  #[inline]
+  pub(crate) fn entry_over(&mut self, index: u32) {
+    if let Some(op) = self.slots.get_mut(index as usize) {
+      op.entry = op.entry.next();
+    }
+  }
+
+  /// The operation at `index` goes on: its entry is over, and the next turn writes
+  /// another one for it.
   #[inline]
   pub(crate) fn go_on(&mut self, index: u32) {
     if let Some(op) = self.slots.get_mut(index as usize) {
@@ -321,19 +398,106 @@ impl OpTable {
     }
   }
 
+  /// The operation at `index` has brought something with its last completion,
+  /// though it is marked. Its last event comes behind that.
+  #[inline]
+  pub(crate) fn end_later(&mut self, index: u32) {
+    let Some(op) = self.slots.get_mut(index as usize) else {
+      return;
+    };
+    op.state = State::Ended;
+    if core::mem::replace(&mut op.cancel, Cancel::No) == Cancel::Wanted {
+      self.to_cancel.remove(&mut self.slots, index, queue);
+    }
+    self.ended.push(&mut self.slots, index, queue);
+  }
+
+  /// Counts an end of the receive at `index` for no good reason. Returns how
+  /// many there were in a row.
+  #[inline]
+  pub(crate) fn failed(&mut self, index: u32) -> u8 {
+    self.slots.get_mut(index as usize).map_or(u8::MAX, |op| {
+      op.failures = op.failures.saturating_add(1);
+      op.failures
+    })
+  }
+
+  /// The receive at `index` has brought bytes.
+  #[inline]
+  pub(crate) fn has_received(&mut self, index: u32) {
+    if let Some(op) = self.slots.get_mut(index as usize) {
+      op.failures = 0;
+    }
+  }
+
+  /// Lets the receive at `index`, which has no entry in the kernel, wait for a
+  /// buffer of its group, behind those that wait already.
+  #[inline]
+  pub(crate) fn wait(&mut self, index: u32) {
+    let Some(op) = self.slots.get_mut(index as usize) else {
+      return;
+    };
+    let Work::Recv { group } = op.work else {
+      return;
+    };
+    let was_queued = op.state == State::Queued;
+    op.state = State::Waiting;
+    if was_queued {
+      self.to_submit.remove(&mut self.slots, index, queue);
+    }
+    if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
+      waiting.push(&mut self.slots, index, queue);
+      self.all_waiting = self.all_waiting.saturating_add(1);
+    }
+  }
+
+  /// Lets the oldest receives that wait for a buffer of `group` go on, up to
+  /// `count` of them. The next turn writes their entries.
+  #[inline]
+  pub(crate) fn wake(&mut self, group: u8, count: u32) {
+    for _ in 0..count {
+      let Some(index) = self.first_waiting(group) else {
+        return;
+      };
+      self.leave(group, index);
+      self.go_on(index);
+    }
+  }
+
+  /// The receive that has waited longest for a buffer of `group`.
+  #[inline]
+  pub(crate) fn first_waiting(&self, group: u8) -> Option<u32> {
+    self.waiting.get(usize::from(group))?.first()
+  }
+
+  /// How many receives wait for a buffer.
+  #[inline]
+  pub(crate) const fn waiting(&self) -> u32 {
+    self.all_waiting
+  }
+
+  /// Takes the receive at `index` out of those that wait for a buffer of
+  /// `group`.
+  #[inline]
+  fn leave(&mut self, group: u8, index: u32) {
+    if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
+      waiting.remove(&mut self.slots, index, queue);
+      self.all_waiting = self.all_waiting.saturating_sub(1);
+    }
+  }
+
   /// Marks the operation at `index`, so that it ends.
   ///
-  /// Without an entry it ends here. With one, the kernel is asked to cancel it.
+  /// Without an entry it ends here, marked before or not. With one, the kernel is
+  /// asked to cancel it, once.
   #[inline]
   pub(crate) fn mark(&mut self, index: u32) {
     let Some(op) = self.slots.get_mut(index as usize) else {
       return;
     };
-    if op.marked {
-      return;
-    }
     match op.state {
       State::Free | State::Ended => {}
+      State::InKernel if op.marked => {}
       State::Queued => {
         op.marked = true;
         op.state = State::Ended;
@@ -344,6 +508,14 @@ impl OpTable {
         op.marked = true;
         op.cancel = Cancel::Wanted;
         self.to_cancel.push(&mut self.slots, index, queue);
+      }
+      State::Waiting => {
+        op.marked = true;
+        op.state = State::Ended;
+        if let Work::Recv { group } = op.work {
+          self.leave(group, index);
+        }
+        self.ended.push(&mut self.slots, index, queue);
       }
     }
   }
@@ -376,20 +548,20 @@ impl OpTable {
     }
   }
 
-  /// The kernel's cancel found nothing to cancel. Unless the operation has
-  /// ended since, the kernel is asked once more.
+  /// The kernel's cancel of the entry `number` found nothing to cancel. Unless that
+  /// entry is over by now, the kernel is asked once more.
   ///
   /// The operation can still be there. The kernel tries some operations again on
   /// its own, and while one waits for that, no cancel finds it.
   #[inline]
-  pub(crate) fn cancel_missed(&mut self, key: Key) {
-    let Some(op) = self.slots.get_mut(key.index as usize) else {
+  pub(crate) fn cancel_missed(&mut self, number: Key) {
+    let Some(op) = self.slots.get_mut(number.index() as usize) else {
       return;
     };
     let waits = op.state == State::InKernel && op.cancel == Cancel::Sent;
-    if op.generation == key.generation && waits {
+    if op.entry == number && waits {
       op.cancel = Cancel::Wanted;
-      self.to_cancel.push(&mut self.slots, key.index, queue);
+      self.to_cancel.push(&mut self.slots, number.index(), queue);
     }
   }
 
@@ -407,16 +579,23 @@ impl OpTable {
     let over = Over {
       work: op.work,
       token: op.token,
+      #[cfg(any(test, memslab_uring_sim))]
       lease: op.lease.take(),
     };
     let (state, cancel) = (op.state, op.cancel);
     op.state = State::Free;
     op.cancel = Cancel::No;
     op.socket = NONE;
-    op.generation = op.generation.wrapping_add(1);
+    // It may never have had an entry, and its key names nobody all the same.
+    op.entry = op.entry.next();
     match (state, cancel) {
       (State::Ended, _) => self.ended.remove(&mut self.slots, index, queue),
       (State::Queued, _) => self.to_submit.remove(&mut self.slots, index, queue),
+      (State::Waiting, _) => {
+        if let Work::Recv { group } = over.work {
+          self.leave(group, index);
+        }
+      }
       (State::InKernel, Cancel::Wanted) => self.to_cancel.remove(&mut self.slots, index, queue),
       (State::InKernel | State::Free, _) => {}
     }
@@ -425,15 +604,6 @@ impl OpTable {
     }
     self.free.push_first(&mut self.slots, index, queue);
     Some(over)
-  }
-}
-
-impl Drop for OpTable {
-  #[inline]
-  fn drop(&mut self) {
-    if self.held {
-      core::mem::forget(core::mem::take(&mut self.slots));
-    }
   }
 }
 
