@@ -214,9 +214,9 @@ impl<K: Kernel> Instance<K> {
     &mut self.completions
   }
 
-  /// Offers the kernel every entry written so far, gives it back every place
-  /// read so far, and waits as [`Kernel::enter`] does. Returns how many entries
-  /// the kernel took.
+  /// Lets the kernel see every entry written so far, gives it back every place
+  /// read so far, and enters it as [`Kernel::enter`] does. Returns how many
+  /// entries the kernel took.
   ///
   /// # Safety
   ///
@@ -224,13 +224,13 @@ impl<K: Kernel> Instance<K> {
   #[inline]
   pub(crate) unsafe fn enter(
     &mut self,
+    submit: u32,
     at_least: u32,
     flags: IoringEnterFlags,
     within: Option<Duration>,
   ) -> Result<u32, Errno> {
     self.completions.publish();
     self.submissions.publish();
-    let submit = self.submissions.waiting();
     // SAFETY: the caller's.
     unsafe {
       self
@@ -319,6 +319,7 @@ fn create<K: Kernel>(kernel: &K, sizes: Sizes) -> Result<(K::Fd, io_uring_params
 
 /// The length of the area with both queues: up to the end of the completion
 /// entries, or of the array of places, whichever lies further back.
+#[inline]
 fn queues_len(params: &io_uring_params, own_array: bool) -> Result<usize, SetupError> {
   let end = |offset: u32, count: u32, size: usize| {
     (count as usize)
@@ -340,6 +341,7 @@ fn queues_len(params: &io_uring_params, own_array: bool) -> Result<usize, SetupE
 
 /// Makes the array say that place `n` of the queue holds entry `n`, once and for
 /// all: the ring has no use for another order.
+#[inline]
 fn number_places(array: NonNull<u32>, len: u32) {
   for index in 0..len {
     // SAFETY: the caller's array has `len` places.
@@ -381,6 +383,7 @@ const _: () = {
 };
 
 impl Default for Probe {
+  #[inline]
   fn default() -> Self {
     Self {
       header: [0; 4],
@@ -391,6 +394,7 @@ impl Default for Probe {
 
 impl Probe {
   /// Whether the kernel has `operation`.
+  #[inline]
   fn has(&self, operation: IoringOp) -> bool {
     self
       .operations

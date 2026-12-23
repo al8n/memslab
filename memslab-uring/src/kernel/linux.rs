@@ -5,17 +5,19 @@
 //! Each `unsafe` operation is one system call in a block of its own. What makes
 //! a call sound is the contract of the trait's method, or is said at the block.
 
-use core::{ffi::c_void, ptr, ptr::NonNull, time::Duration};
+use core::{ffi::c_void, mem::MaybeUninit, ptr, ptr::NonNull, time::Duration};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use rustix::{
-  io::Errno,
+  event::{EventfdFlags, eventfd},
+  io::{Errno, read},
   io_uring::{
     IORING_OFF_SQ_RING, IORING_OFF_SQES, IoringEnterFlags, IoringRegisterOp, io_uring_enter,
     io_uring_enter_arg, io_uring_getevents_arg, io_uring_params, io_uring_ptr, io_uring_register,
     io_uring_setup,
   },
   mm::{MapFlags, ProtFlags, mmap, munmap},
+  process::{Resource, getrlimit},
   thread::{CpuSet, sched_getaffinity},
 };
 
@@ -139,5 +141,39 @@ impl Kernel for Linux {
   #[inline]
   fn affinity(&self) -> Result<CpuSet, Errno> {
     sched_getaffinity(None)
+  }
+
+  #[inline]
+  fn descriptor_limit(&self) -> Option<u64> {
+    getrlimit(Resource::Nofile).current
+  }
+
+  #[inline]
+  fn counter(&self) -> Result<OwnedFd, Errno> {
+    eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+  }
+
+  #[inline]
+  fn take(&self, counter: &OwnedFd) -> Result<u64, Errno> {
+    let mut count = [0; 8];
+    read(counter, &mut count)?;
+    Ok(u64::from_ne_bytes(count))
+  }
+
+  #[inline]
+  fn now(&self) -> u64 {
+    let mut now = MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the call writes one `timespec`, to memory that is there for it.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, now.as_mut_ptr()) } != 0 {
+      // It does not fail for this clock. A failure would count as the end of
+      // time, so that whoever waits for a moment stops waiting.
+      return u64::MAX;
+    }
+    // SAFETY: the call succeeded, so it has written the whole value.
+    let now = unsafe { now.assume_init() };
+    // Neither part is negative.
+    (now.tv_sec as u64)
+      .saturating_mul(1_000_000_000)
+      .saturating_add(now.tv_nsec as u64)
   }
 }

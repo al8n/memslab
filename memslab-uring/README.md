@@ -2,7 +2,22 @@
 
 An io_uring ring for one thread. It holds every buffer for as long as the kernel may touch it, so its whole API is safe code for the caller, and it allocates nothing after startup. The buffers come from [memslab](https://github.com/al8n/memslab)'s slab pools.
 
-**This crate is being built, and is not published.** So far it has the lowest layer: the setup of an instance, its two queues, and the tests that hold them against real kernels. The ring itself, with its operations and sockets, comes next. Then come receiving and sending.
+**This crate is being built, and is not published.** So far a ring can be created, take sockets in, close them, be woken from another thread, and be finished or dropped. The tables, and the rules that keep the kernel's memory and ours apart, are there. Receiving comes next, then sending.
+
+## How it works
+
+One thread owns the ring, and turns it:
+
+1. Ask for something. The ring only notes it.
+2. Call `turn`. It hands everything to the kernel, waits as long as you allow, and collects what the kernel has finished, in one system call. With `Wait::now()` and nothing to do it makes none, so a loop may spin on it.
+3. Read what has happened with `next_event`.
+
+Whatever an operation needs moves into the ring, and comes back with the operation's last event. Nothing else can reach it meanwhile.
+
+- **Sizes are fixed at startup.** `RingConfig` says how many operations, sockets and receive buffers there are. At a limit the ring refuses, and gives back what it was given. The completion queue has a place for everything that can be under way, so it cannot overflow.
+- **A cancelled operation still ends with an event,** and a closed socket's own event comes after those of its operations. Its descriptor closes when the kernel is done with the last of them, and not before. A descriptor number belongs to the whole process, and an entry that ran after the close could reach something else.
+- **Dropping a ring** cancels everything and waits for it, for at most a second. What the kernel still uses then is leaked, never freed. `finish` lets you wait longer, or decide.
+- **The pool that lends receive buffers** may be trimmed at any time: a slot that the kernel has is not free. That ends when a pool's arenas are registered with the kernel, which this crate does not do yet. Such a pool must never be trimmed.
 
 ## What it runs on
 
