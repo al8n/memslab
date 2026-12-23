@@ -2,8 +2,49 @@
 //! which number is out of range.
 
 use core::fmt;
+use std::io;
 
 use rustix::io::Errno;
+
+/// An error of the operating system: one of the numbers that `errno(3)` lists.
+///
+/// It turns into an [`io::Error`] with `?`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OsError(i32);
+
+impl OsError {
+  #[inline]
+  pub(crate) const fn new(errno: Errno) -> Self {
+    Self(errno.raw_os_error())
+  }
+
+  /// The number.
+  #[inline]
+  pub const fn raw_os_error(self) -> i32 {
+    self.0
+  }
+
+  /// What kind of error the number stands for.
+  #[inline]
+  pub fn kind(self) -> io::ErrorKind {
+    io::Error::from(self).kind()
+  }
+}
+
+impl From<OsError> for io::Error {
+  #[inline]
+  fn from(error: OsError) -> Self {
+    Self::from_raw_os_error(error.0)
+  }
+}
+
+impl fmt::Display for OsError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Display::fmt(&io::Error::from(*self), f)
+  }
+}
+
+impl core::error::Error for OsError {}
 
 /// Why no ring could be created.
 ///
@@ -60,6 +101,10 @@ pub enum Need {
   Poll,
   /// The operation that cancels another.
   Cancel,
+  /// The operation that receives.
+  Receive,
+  /// The operation that accepts a connection.
+  Accept,
 }
 
 impl fmt::Display for Need {
@@ -70,6 +115,8 @@ impl fmt::Display for Need {
       Self::TimedWait => "a wait with a time limit",
       Self::Poll => "the poll operation",
       Self::Cancel => "the cancel operation",
+      Self::Receive => "the receive operation",
+      Self::Accept => "the accept operation",
     })
   }
 }
@@ -79,14 +126,15 @@ impl fmt::Display for Need {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemRefused {
   step: Step,
-  errno: Errno,
+  error: OsError,
 }
 
 impl SystemRefused {
   /// `step`, refused with `errno`.
   #[inline]
   pub(crate) const fn new(step: Step, errno: Errno) -> Self {
-    Self { step, errno }
+    let error = OsError::new(errno);
+    Self { step, error }
   }
 
   /// The step that failed.
@@ -97,14 +145,14 @@ impl SystemRefused {
 
   /// The system's answer.
   #[inline]
-  pub const fn errno(&self) -> Errno {
-    self.errno
+  pub const fn error(&self) -> OsError {
+    self.error
   }
 }
 
 impl fmt::Display for SystemRefused {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "the system refused {}: {}", self.step, self.errno)
+    write!(f, "the system refused {}: {}", self.step, self.error)
   }
 }
 
@@ -120,6 +168,8 @@ pub enum Step {
   Probe,
   /// Limiting the kernel's worker threads.
   LimitWorkers,
+  /// Telling the kernel where the receive buffers will be lent.
+  RegisterBuffers,
   /// Creating the counter that lets another thread wake the ring.
   Waker,
 }
@@ -131,6 +181,7 @@ impl fmt::Display for Step {
       Self::Map => "to map the ring's queues",
       Self::Probe => "to list the ring's operations",
       Self::LimitWorkers => "to limit the ring's worker threads",
+      Self::RegisterBuffers => "to register the ring's receive buffers",
       Self::Waker => "to create the ring's waker",
     })
   }
@@ -146,6 +197,9 @@ pub enum RingConfigError {
   /// A ring without sockets.
   #[error("a ring needs at least one socket")]
   NoSockets,
+  /// More than 131,072 sockets. No ring has operations for so many.
+  #[error("{0} sockets: more than 131072")]
+  TooManySockets(u32),
   /// The receive buffers of a size class are not a power of two up to 32,768.
   #[error("{0} receive buffers for each size class: not a power of two up to 32768")]
   Rx(u32),
@@ -266,6 +320,13 @@ pub enum SubmitError {
   /// The handle names no open socket of this ring.
   #[error("not an open socket of this ring")]
   UnknownSocket,
+  /// The receive pool of this ring has no such size class.
+  #[error("not a size class of this ring's receive pool")]
+  UnknownClass,
+  /// The socket receives already. Two receives at once could hand its bytes over
+  /// in either order.
+  #[error("the socket receives already")]
+  RecvInFlight,
 }
 
 /// A refusal that gives back what the ring did not take.
@@ -305,19 +366,25 @@ pub struct UnknownSocket;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TurnError {
-  /// The kernel had no memory left, and has lost a completion. Or an earlier call
-  /// to the ring has panicked. From now on nobody knows which operations are in
-  /// flight. The ring does nothing more, and every later turn says the same.
-  /// Dropping it leaks what the kernel may still use.
+  /// Nobody knows any more what the kernel still uses. Either it had no memory
+  /// left, and has lost a completion. Or an earlier call to the ring has panicked.
+  /// Or a completion says what no kernel should say: that a receive buffer was
+  /// filled which the kernel cannot have had, or with more than it holds.
+  ///
+  /// The ring does nothing more, and every later turn says the same. If it was a lost
+  /// completion, [`next_event`](crate::Ring::next_event) still reads the others.
+  /// Dropping the ring leaks what the kernel may still use.
   #[error("nobody knows any more what the kernel has")]
   Lost,
   /// The kernel refused the call.
   ///
   /// `EAGAIN` and `ENOMEM` say that it lacked memory. Nothing is lost, and
   /// another turn asks again. **Every other error is for good:** the next turn
-  /// only gets it once more.
+  /// only gets it once more. The [kinds](OsError::kind) of the two are
+  /// [`WouldBlock`](io::ErrorKind::WouldBlock) and
+  /// [`OutOfMemory`](io::ErrorKind::OutOfMemory).
   #[error("the kernel refused to go on: {0}")]
-  Refused(Errno),
+  Refused(OsError),
 }
 
 #[cfg(test)]
