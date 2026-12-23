@@ -212,6 +212,12 @@ impl Ring {
   ///
   /// `rx` is the pool that the receive buffers will come from.
   ///
+  /// The kernel can run operations on worker threads of its own. No operation of
+  /// a ring needs one, so the ring allows at most one of each of the two kinds,
+  /// on the processors that this thread may use. **These two settings belong to
+  /// the thread:** they hold for every io_uring instance that it uses, also for
+  /// one of another library.
+  ///
   /// # Errors
   ///
   /// Says what the kernel lacks or forbids, or which number of the

@@ -43,8 +43,7 @@ fn needs_and_steps_have_names_of_their_own() {
     Step::Map,
     Step::Probe,
     Step::LimitWorkers,
-    Step::ReadAffinity,
-    Step::PinWorkers,
+    Step::Waker,
   ]
   .map(|step| step.to_string());
   let mut names = [needs.as_slice(), steps.as_slice()].concat();

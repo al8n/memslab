@@ -124,8 +124,6 @@ fn every_step_can_be_refused() {
     (Call::Map, 2, Step::Map),
     (Call::Register, 1, Step::Probe),
     (Call::Register, 2, Step::LimitWorkers),
-    (Call::Affinity, 1, Step::ReadAffinity),
-    (Call::Register, 3, Step::PinWorkers),
   ];
   for release in Release::ALL {
     for (call, nth, step) in steps {
@@ -135,6 +133,19 @@ fn every_step_can_be_refused() {
       assert_eq!(refusal(&kernel), expected);
       assert_eq!(kernel.calls(call), nth);
     }
+  }
+}
+
+/// No operation needs a worker, so nothing depends on where one would run.
+#[test]
+fn a_ring_does_without_the_pin_of_its_workers() {
+  for (call, nth, registrations) in [(Call::Affinity, 1, 2), (Call::Register, 3, 3)] {
+    let kernel = Sim::new(Release::V6_18);
+    kernel.refuse(call, nth, Errno::INVAL);
+    let mut ring = Instance::new(kernel.clone(), SIZES).unwrap();
+    assert_eq!(kernel.calls(call), nth);
+    assert_eq!(kernel.calls(Call::Register), registrations);
+    drive(&mut ring, 20);
   }
 }
 
