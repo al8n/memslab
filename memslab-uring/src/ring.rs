@@ -41,18 +41,14 @@ pub struct OpId {
 }
 
 /// How long a [`turn`](Ring::turn) waits, and for how many completions.
+///
+/// Completions that nobody has read yet count too. A wait for more than one
+/// always has a time limit: see [`batch`](Self::batch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Wait {
-  limit: Limit,
-  at_least: u32,
-}
-
-/// The longest that a wait lasts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Limit {
-  Now,
-  UpTo(Duration),
-  Forever,
+  count: u32,
+  /// `None` is no limit. Only a count of 0 or 1 comes without one.
+  within: Option<Duration>,
 }
 
 impl Wait {
@@ -60,17 +56,8 @@ impl Wait {
   #[inline]
   pub const fn now() -> Self {
     Self {
-      limit: Limit::Now,
-      at_least: 0,
-    }
-  }
-
-  /// Waits for one completion, but no longer than `limit`.
-  #[inline]
-  pub const fn up_to(limit: Duration) -> Self {
-    Self {
-      limit: Limit::UpTo(limit),
-      at_least: 1,
+      count: 0,
+      within: None,
     }
   }
 
@@ -78,33 +65,45 @@ impl Wait {
   #[inline]
   pub const fn forever() -> Self {
     Self {
-      limit: Limit::Forever,
-      at_least: 1,
+      count: 1,
+      within: None,
     }
   }
 
-  /// Waits for `count` completions instead of one.
+  /// Waits for one completion, but no longer than `within`.
+  #[inline]
+  pub const fn up_to(within: Duration) -> Self {
+    Self {
+      count: 1,
+      within: Some(within),
+    }
+  }
+
+  /// Waits for `count` completions, but no longer than `within`.
+  ///
+  /// This wait can last all of its time, even if a [`Waker`] wakes the ring: a
+  /// wake is one completion, and the wait goes on for the others. So choose a
+  /// time that a wake can bear.
   ///
   /// From Linux 6.13 on, one turn collects no more than 20 completions, or
-  /// `count` if that is more. The rest come with the next turns. So a larger
-  /// count makes sense for [`now`](Self::now) too, which does not wait for it.
+  /// `count` if that is more. The rest come with the next turns. So a large count
+  /// makes sense with a time of zero too. Then the turn does not wait.
   #[inline]
-  #[must_use]
-  pub const fn at_least(self, count: u32) -> Self {
+  pub const fn batch(count: u32, within: Duration) -> Self {
     Self {
-      at_least: count,
-      ..self
+      count,
+      within: Some(within),
     }
-  }
-
-  #[inline]
-  pub(crate) const fn limit(&self) -> Limit {
-    self.limit
   }
 
   #[inline]
   pub(crate) const fn count(&self) -> u32 {
-    self.at_least
+    self.count
+  }
+
+  #[inline]
+  pub(crate) const fn within(&self) -> Option<Duration> {
+    self.within
   }
 }
 
@@ -136,9 +135,10 @@ pub enum Event {
 
 /// Wakes a ring from any thread.
 ///
-/// A wake is not lost: the ring's current wait ends, or the next one does. The
-/// ring then reports one [`Event::Woken`], however many wakes came before it.
-/// A wake after the ring is gone does nothing.
+/// A wake is not lost: it ends the ring's current wait, or the next one. Only a
+/// [`batch`](Wait::batch) goes on, until its time is over or its count is
+/// reached. The ring then reports one [`Event::Woken`], however many wakes came
+/// before it. A wake after the ring is gone does nothing.
 #[derive(Clone, Debug)]
 pub struct Waker(Arc<OwnedFd>);
 

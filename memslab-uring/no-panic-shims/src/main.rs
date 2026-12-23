@@ -213,7 +213,7 @@ fn call_every_shim(tally: &mut Tally, pool: &LocalSlabPool, ops: u32, sockets: u
   tally.expect("turn, woken", shim_turn(&mut ring, Wait::forever()));
   tally.expect("next event, woken", shim_next_event(&mut ring) == 1);
   let limit = Duration::from_millis(1);
-  for wait in [Wait::now(), Wait::up_to(limit), Wait::now().at_least(30)] {
+  for wait in [Wait::now(), Wait::up_to(limit), Wait::batch(30, limit)] {
     tally.expect("turn", shim_turn(&mut ring, black_box(wait)));
     tally.expect("next event", shim_next_event(&mut ring) == 0);
   }

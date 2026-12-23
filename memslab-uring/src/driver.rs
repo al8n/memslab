@@ -45,7 +45,7 @@ use crate::{
   list::NONE,
   ops::{Key, OpTable, State, Work},
   queue::Completion,
-  ring::{Limit, Wait},
+  ring::Wait,
   sockets::SocketTable,
 };
 
@@ -320,20 +320,14 @@ impl<K: Kernel> Driver<K> {
       while ring.write_entries() {
         ring.make_room()?;
       }
-      let (mut at_least, mut within) = match wait.limit() {
-        // A wait that is over at once lets one call collect more.
-        Limit::Now if wait.count() > 0 => (wait.count(), Some(Duration::ZERO)),
-        Limit::Now => (0, None),
-        Limit::UpTo(limit) => (wait.count(), Some(limit)),
-        Limit::Forever => (wait.count(), None),
-      };
+      let (mut at_least, mut within) = (wait.count(), wait.within());
       if ring.has_events() {
         (at_least, within) = (0, None);
       }
       let unread = ring.instance.completions().waiting();
       let submissions = ring.instance.submissions();
       let nothing_to_do = submissions.waiting() == 0 && submissions.flags().is_empty();
-      if nothing_to_do && (unread >= at_least || wait.limit() == Limit::Now) {
+      if nothing_to_do && (unread >= at_least || within == Some(Duration::ZERO)) {
         return Ok(());
       }
       ring.call(at_least, within)

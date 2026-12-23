@@ -232,9 +232,9 @@ impl Model {
   fn turn(&mut self, which: usize) {
     let wait = match which % 4 {
       0 => Wait::now(),
-      1 => Wait::now().at_least(30),
+      1 => Wait::batch(30, Duration::ZERO),
       2 => Wait::up_to(Duration::from_millis(1)),
-      _ => Wait::up_to(Duration::from_millis(1)).at_least(3),
+      _ => Wait::batch(3, Duration::from_millis(1)),
     };
     match self.ring.turn(wait) {
       Ok(()) | Err(TurnError::Refused(Errno::AGAIN)) => {}
