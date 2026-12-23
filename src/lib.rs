@@ -56,13 +56,17 @@ pub const MAX_SLOTS: u16 = 32_768;
 mod config;
 mod error;
 
-// A capsule (design §4): it declares `unsafe fn commit`, and holds the commit
-// predicate that every `fill_with` relies on.
+// `unsafe` is in capsules alone: modules that say what each of their `unsafe`
+// operations rests on, and keep every field that it reads to themselves.
+// `ci/unsafe_allowlist.txt` lists them.
+
+// A capsule: it declares `unsafe fn commit`, and holds the commit predicate that
+// every `fill_with` relies on.
 #[allow(unsafe_code)]
 mod traits;
 
-// A capsule (design §4): `Vec::set_len` behind `commit` and behind the commit
-// predicate (U10), and the `commit` implementations (U11).
+// A capsule: `Vec::set_len` behind `commit` and behind the commit predicate
+// (U10), and the `commit` implementations (U11).
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[allow(unsafe_code)]
 mod heap;
@@ -72,8 +76,8 @@ mod heap;
 #[cfg(any(feature = "std", feature = "alloc"))]
 mod slab;
 
-// A capsule (design §4), under the cfgs of CI's memory tools only: what the
-// pool tells the tool it runs under (U12 and U19).
+// A capsule, under the cfgs of CI's memory tools only: what the pool tells the
+// tool it runs under (U12 and U19).
 #[cfg(all(
   any(memslab_asan_poison, memslab_msan, memslab_memcheck),
   any(feature = "std", feature = "alloc")

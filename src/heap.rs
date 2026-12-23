@@ -3,8 +3,8 @@
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Without a canary cfg, it holds three
-//! `unsafe` blocks:
+//! This module is a capsule. Without a canary cfg, it holds three `unsafe`
+//! blocks:
 //! - U10: `Vec::set_len`, in `commit`, and in `fill_with` behind `commit_ok`;
 //! - U11: the trait's `commit`, which forwards to the inherent one. Both are
 //!   `unsafe fn`s, whose caller vouches for the bytes they commit.

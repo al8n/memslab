@@ -1,9 +1,9 @@
-//! The slab pool (design §2.5, §2.6 and §3): one arena of fixed-size slots
-//! per size class, and leases over those slots.
+//! The slab pool: one arena of fixed-size slots per size class, and leases
+//! over those slots.
 //!
-//! - `mapped.rs` and `allocated.rs` are capsules (design §4), of which each
-//!   build has one, under the name `memory`: the arenas' `Memory`, from the
-//!   system (U13 to U17) or from the global allocator (U1 and U2).
+//! - `mapped.rs` and `allocated.rs` are capsules, of which each build has one,
+//!   under the name `memory`: the arenas' `Memory`, from the system (U13 to U17)
+//!   or from the global allocator (U1 and U2).
 //! - `pages.rs` is safe code: which pages `trim` gives back, and `Trimmed`.
 //! - `arena.rs` is a capsule: the arenas, their free stacks, and the affine
 //!   `Slot` (U2, U3, U3a, U12, U16 and U18).

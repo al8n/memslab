@@ -1,6 +1,6 @@
 //! The allocation oracle for [`LocalVecCache`]: startup allocation counts,
 //! failed construction cleanup, zero-alloc steady state, refusal frees, wipe
-//! probes, and V8's two-in-flight recycle gate.
+//! probes, and a cycle in which two `Vec`s are out at a time.
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 #[allow(dead_code)]

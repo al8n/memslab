@@ -1,6 +1,6 @@
-//! The pool configuration (design §2.2): size classes, slot ids, class
-//! specs, the heap fallback policy, and the resolution that checks them. Core
-//! tier, safe code: pure validation, apart from the page-size query.
+//! The pool configuration: size classes, slot ids, class specs, the heap
+//! fallback policy, and the resolution that checks them. Core tier, safe code:
+//! pure validation, apart from the page-size query.
 
 use core::{alloc::Layout, fmt};
 

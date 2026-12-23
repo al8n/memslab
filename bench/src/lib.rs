@@ -1,5 +1,5 @@
-//! memslab's bench harness: one adapter per subject, and the workloads of the
-//! design's §7.1.
+//! memslab's bench harness: one adapter per subject, and the workloads that run
+//! over all of them.
 //!
 //! memslab's `BufPool` and `BufLease` are sealed, so the benches drive every
 //! subject through `BenchPool` and `BenchLease`, which this crate defines. The
@@ -249,8 +249,8 @@ impl BenchLease for HeapLease {
 }
 
 /// memslab's `LocalSlabPool`: a slot per lease, and the heap for a body above
-/// every class. An RX read checks out the class it computed once, which is
-/// the RX hot path of the design's §2.5.
+/// every class. An RX read checks out the class it computed once, as a driver
+/// does.
 pub struct SlabSubject {
   pool: LocalSlabPool,
   rx: SizeClass,

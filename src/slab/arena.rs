@@ -1,23 +1,23 @@
-//! The slab arenas (design §3.3): [`Arena`], fixed-size slots in one
-//! allocation with a stack of its free slot ids; [`Arenas`], one arena per
-//! size class, and a count for each slot; [`Slot`], the affine token for one slot
-//! that is out; and [`Share`], one of the tokens for a slot that has many.
+//! The slab arenas: [`Arena`], fixed-size slots in one allocation with a stack
+//! of its free slot ids; [`Arenas`], one arena per size class, and a count for
+//! each slot; [`Slot`], the affine token for one slot that is out; and [`Share`],
+//! one of the tokens for a slot that has many.
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Each of its `unsafe` operations sits
-//! in a block of its own:
+//! This module is a capsule. Each of its `unsafe` operations sits in a block of
+//! its own:
 //! - U2: the release of an arena's memory, in `Arena`'s `Drop`;
 //! - U3: `base.add(off)`, a slot's start, in `Arena::pop`;
 //! - U3a: the slot-sized reborrow, `from_raw_parts_mut::<MaybeUninit<u8>>`
-//!   over the slot, in `Arena::pop` (§3.2);
+//!   over the slot, in `Arena::pop`;
 //! - U16: the discard of a run of free slots' pages, in `Arena::trim`;
 //! - U18: the byte that is written into each page of a new arena, in
 //!   `Arena::prefault`, and the pointer to it;
 //! - U12, under `--cfg memslab_asan_poison` only: the calls into `sanitize.rs`
 //!   that poison a slot when it is pushed, and unpoison it when it is popped.
 //!
-//! Every field that these proofs read is private to this module (§4, rule 1).
+//! Every field that these proofs read is private to this module.
 //! The memory itself is a `Memory`, whose promises `slab.rs` states.
 //!
 //! # I3, the partition
@@ -39,7 +39,7 @@
 //!
 //! `trim` sorts the ids it goes through as `Arena::new` lays them out, largest
 //! at the bottom. So the ids that were never popped stay below all others, in
-//! order, and the slots ever touched stay a prefix (§3.1).
+//! order, and the slots ever touched stay a prefix.
 //!
 //! **I4, the stack's length.** `free.len() == slots`: `Arena::new` pushes
 //! exactly `slots` ids, and nothing else changes the length, since the stack
@@ -79,7 +79,7 @@
 //!   that are home.
 //!
 //! The arena stays allocated while one of its `Slot`s is out: `Drop` frees it
-//! only when every id is home, and leaks it otherwise (§3.3).
+//! only when every id is home, and leaks it otherwise.
 //!
 //! A `Share` keeps the first and the last of them for reads, and the arena stays
 //! allocated for it too. In place of the second, others refer to the bytes only
@@ -90,7 +90,7 @@
 //! that `pop`'s proof made, not from a second accessor. It costs one `u32`
 //! store in `pop`, and a `Slot` stays 16 bytes on 64-bit targets.
 //!
-//! # Every `pub(crate)` function is sound for any caller (§3.3)
+//! # Every `pub(crate)` function is sound for any caller
 //!
 //! - `pop` hands out a free id exactly once.
 //! - `push` accepts only a `Slot`, which only `pop` makes. It checks the
@@ -108,8 +108,8 @@
 //! - `trim` discards only bytes of slots whose ids it finds on the free stack.
 //!   It runs no code of a caller, and pops nothing, so they are free until it
 //!   returns.
-//! - Dropping an `Arenas` while one of its `Slot`s is held leaks that arena
-//!   (§3.3), so the held `Slot` can never match a later arena.
+//! - Dropping an `Arenas` while one of its `Slot`s is held leaks that arena, so
+//!   the held `Slot` can never match a later arena.
 //! - `Slot::ptr` returns a raw pointer. Using it needs `unsafe`, in a capsule,
 //!   with its own proof.
 //!
@@ -206,10 +206,10 @@ pub(crate) struct Arenas {
 
 impl Arena {
   /// An arena of `slots` slots of `slot_size` bytes, at `arena_align`. It
-  /// proves U3 itself (§3.3): it refuses a zero slot size and a zero slot
-  /// count, and builds its `Layout` from its own arguments with checked
-  /// arithmetic, relying on nothing that `resolve` checked. `position` is the
-  /// class's place in its configuration, which its errors carry.
+  /// proves U3 itself: it refuses a zero slot size and a zero slot count, and
+  /// builds its `Layout` from its own arguments with checked arithmetic, relying
+  /// on nothing that `resolve` checked. `position` is the class's place in its
+  /// configuration, which its errors carry.
   ///
   /// The free stack is allocated before the memory, so memory that cannot be
   /// had frees the stack by the stack's own drop. What `residency` asks for
@@ -238,7 +238,7 @@ impl Arena {
       return Err(BuildError::Alloc(fault));
     }
     // `[slots - 1, ..., 1, 0]`, so the first pops take slots 0, 1, 2 and so
-    // on, and the slots ever touched stay a prefix (§3.1). The capacity is
+    // on, and the slots ever touched stay a prefix. The capacity is
     // reserved, so no push grows the stack; the guard says so to the
     // optimizer, which then drops `push`'s growth path.
     for id in (0..slots).rev() {
@@ -321,7 +321,7 @@ impl Arena {
     // slot memory through `base`. `MaybeUninit<u8>` needs no initialized byte.
     let bytes = unsafe { slice::from_raw_parts_mut(start.as_ptr().cast::<MaybeUninit<u8>>(), len) };
     // The `Slot`'s pointer comes from the slot-sized reborrow, so its tag
-    // covers this slot and nothing else (§3.2).
+    // covers this slot and nothing else.
     let ptr = NonNull::from(bytes).cast::<u8>();
     #[cfg(memslab_asan_poison)]
     {
@@ -437,7 +437,7 @@ impl Arena {
   ///
   /// With `id < slots`, a matching address lies inside this arena's
   /// allocation, and no other live allocation overlaps it, so the test is
-  /// complete, even against an adjacent arena of another slot size (§3.5).
+  /// complete, even against an adjacent arena of another slot size.
   #[inline]
   fn slot_matches(&self, ptr: usize, id: u16) -> bool {
     if id >= self.slots {
@@ -460,7 +460,7 @@ impl Drop for Arena {
   #[inline]
   fn drop(&mut self) {
     // A slot is out: a forgotten lease or share, or a push that refused. The arena
-    // is leaked, so that the slot's memory stays allocated (§3.3).
+    // is leaked, so that the slot's memory stays allocated.
     if !self.is_full() {
       return;
     }
@@ -684,7 +684,7 @@ fn arena_bytes(config: &ResolvedConfig) -> usize {
   })
 }
 
-/// The arena's layout (§3.1): `slot_size * slots` bytes, rounded up to
+/// The arena's layout: `slot_size * slots` bytes, rounded up to
 /// `arena_align`, at that alignment. `None` when a step overflows, or when
 /// `Layout` refuses the alignment or the size.
 #[inline]

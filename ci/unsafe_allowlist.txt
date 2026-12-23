@@ -5,7 +5,7 @@
 # `ci/unsafe_check.py` reads this list. An attribute that lowers `unsafe_code`
 # on a module missing from it fails the check, and so does an entry that no
 # attribute uses. A module joins the list in the change that brings its
-# `unsafe`, which is where its capsule is argued (design §4).
+# `unsafe`, and says there what each `unsafe` operation rests on.
 
 # Declares `unsafe fn commit`, and holds the commit predicate `commit_ok`.
 traits

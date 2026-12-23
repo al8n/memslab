@@ -1,8 +1,7 @@
-//! The slab pool against its models (design §6.1): the pool model of
-//! `support/pool_model.rs` over scripts of pool and window operations, trims
-//! among them (§6.1's P1 to P4, P6, P7 and P11), the window model of
-//! `support/window_model.rs`, shared with the heap lease (§6.1's P10), and the
-//! checkout capacity (§6.1's P5).
+//! The slab pool against its models: the pool model of `support/pool_model.rs`
+//! over scripts of pool and window operations, trims and shared leases among
+//! them, the window model of `support/window_model.rs`, shared with the heap
+//! lease, and the checkout capacity.
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 #[path = "support/pool_model.rs"]
@@ -179,7 +178,7 @@ fn relocate(
   } = leases.remove(index);
   let needed = min_len.max(window.data.len());
   if needed <= window.cap {
-    // With the room, it compacts in place (§2.6).
+    // With the room, it compacts in place.
     let moved = match lease.relocate(min_len) {
       Ok(moved) => moved,
       Err(refused) => {
@@ -221,7 +220,7 @@ fn relocate(
       );
     }
     Err(refused) => {
-      // §6.1's P7: the refusal hands the lease back untouched.
+      // The refusal hands the lease back untouched.
       prop_assert_eq!(refusal(refused.error()), expected);
       leases.insert(
         index,
@@ -254,7 +253,7 @@ fn invariants(
     .map_err(|why| TestCaseError::fail(format!("lease {index}: {why}")))?;
     prop_assert_eq!(slot_of(&live.lease), live.slot);
   }
-  // §6.1's P3: leases never overlap, and every lease of a class sits at
+  // Leases never overlap, and every lease of a class sits at
   // `base + id * size` of one base.
   let mut bases = [None; CLASSES.len()];
   for (index, a) in leases.iter().enumerate() {
@@ -521,8 +520,8 @@ proptest! {
     pool_case(fallback, max_heap_len, zeroize, &ops)?;
   }
 
-  /// §6.1's P10: one script of window operations, against the slab pool, the heap
-  /// pool and the window model. The slab pool's ceiling is
+  /// One script of window operations, against the slab pool, the heap pool and
+  /// the window model. The slab pool's ceiling is
   /// `max(262_144, 65_536)`.
   #[test]
   fn slab_window_matches_the_window_model(
@@ -536,8 +535,8 @@ proptest! {
     window_model::run(&heap, 65_536, first, &ops, &|n| (n > 65_536).then_some((n, 65_536)))?;
   }
 
-  /// §6.1's P5: the smallest class that holds `min_len`, and above every class a
-  /// heap lease of exactly `min_len`.
+  /// The smallest class that holds `min_len`, and above every class a heap lease
+  /// of exactly `min_len`.
   #[test]
   fn checkout_capacity_is_at_least_the_request(min_len in 0_usize..=400_000) {
     let pool = LocalSlabPool::new(PoolConfig::new()).expect("the default classes build");

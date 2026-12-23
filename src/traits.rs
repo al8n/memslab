@@ -1,7 +1,6 @@
 //! The pool traits, and the commit predicate their leases share.
 //!
-//! This module is a capsule (design §4) for two reasons, and it holds no
-//! `unsafe` block:
+//! This module is a capsule for two reasons, and it holds no `unsafe` block:
 //! - it declares `unsafe fn commit`, which the `unsafe_code` lint reports;
 //! - it holds `commit_ok`, the predicate that every `fill_with` commits
 //!   under, and that the `set_len` proofs of the leases rely on (U10).

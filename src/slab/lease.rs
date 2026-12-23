@@ -1,10 +1,9 @@
-//! The lease core (design §3.4): [`PoolInner`], which a pool's handles and
-//! leases share behind one `Rc`, and [`SlabLease`]'s window.
+//! The lease core: [`PoolInner`], which a pool's handles and leases share behind
+//! one `Rc`, and [`SlabLease`]'s window.
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Only it builds a lease, through three
-//! builders:
+//! This module is a capsule. Only it builds a lease, through three builders:
 //! - `SlabLease::from_slot`, which is private to this module. Its two callers,
 //!   `SlabLease::checkout_class` and `SlabLease::checkout_slot`, pop the `Slot`
 //!   from `pool.arenas` themselves and pass that same pool, whose `Rc` the lease
@@ -24,7 +23,7 @@
 //!   `Slot` exists. The `Slot` is unique: only `Arena::pop` makes one, and
 //!   `Arenas::unshare` makes it again, it is affine, and I3 and I5 hold. The
 //!   lease's `Rc` keeps alive the `PoolInner` whose `Arenas` own the slot's
-//!   arena, and an arena with a `Slot` out is never freed (§3.3);
+//!   arena, and an arena with a `Slot` out is never freed;
 //! - heap-backed: `base` and `cap` are the raw parts of a `Vec<u8>` that
 //!   `heap_parts` took from `Vec::into_raw_parts`, and that one `HeapParts`
 //!   carried to this lease alone;
@@ -61,8 +60,7 @@
 //!   for the bytes it commits. The inherent `commit` holds no `unsafe` block;
 //!   the trait's `commit`, which forwards to it, holds the one U11 block.
 //!
-//! Every field that these proofs read is private to this module (§4,
-//! rule 1).
+//! Every field that these proofs read is private to this module.
 //!
 //! # The writers
 //!
@@ -331,7 +329,7 @@ pub(crate) struct HeapParts {
 }
 
 // 8 (base) + 16 (the offsets) + 24 (the backing) + 8 (the `Rc`) = 56, with no
-// padding, and `base`'s niche keeps the `Option` the same size (§3.4).
+// padding, and `base`'s niche keeps the `Option` the same size.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<SlabLease>() == 56 && size_of::<Option<SlabLease>>() == 56);
 
