@@ -302,8 +302,9 @@ impl Ring {
   ///
   /// # Errors
   ///
-  /// [`TurnError::Refused`] if the kernel has no memory for the call: nothing is
-  /// lost, and the next turn asks again. [`TurnError::Lost`] is for good.
+  /// [`TurnError::Refused`] if the kernel does not take the call. For want of
+  /// memory nothing is lost, and the next turn asks again. Any other refusal is
+  /// for good, and so is [`TurnError::Lost`].
   #[inline]
   pub fn turn(&mut self, wait: Wait) -> Result<(), TurnError> {
     self.driver.turn(wait)

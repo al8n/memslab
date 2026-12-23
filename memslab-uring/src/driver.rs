@@ -26,7 +26,7 @@
 //! Its `unsafe` operations are the calls that hand entries to the kernel, and
 //! the commit of what the kernel has written into a lease.
 
-use core::time::Duration;
+use core::{mem, time::Duration};
 use std::sync::Arc;
 
 use memslab::{BufLease, SlabLease};
@@ -176,9 +176,10 @@ pub(crate) struct Driver<K: Kernel> {
   in_kernel: u32,
   /// The completions that named no entry in the kernel.
   strays: u64,
-  /// Whether a method is at work. It is still up in a drop only after a panic.
+  /// Whether a method is at work. After a panic it stays up for good.
   busy: bool,
-  /// Whether the kernel has lost a completion.
+  /// Whether the kernel has lost a completion, or a method was called after
+  /// another one had panicked.
   lost: bool,
 }
 
@@ -217,12 +218,16 @@ impl<K: Kernel> Driver<K> {
     })
   }
 
-  /// Runs a method that changes the ring. If it panics, `busy` stays up.
+  /// Runs a method that changes the ring.
+  ///
+  /// If it panics, `busy` stays up. The next method, should somebody call one,
+  /// finds that, leaves it up, and stops the ring.
   #[inline]
   fn work<R>(&mut self, method: impl FnOnce(&mut Self) -> R) -> R {
-    self.busy = true;
+    let before = mem::replace(&mut self.busy, true);
+    self.lost |= before;
     let result = method(self);
-    self.busy = false;
+    self.busy = before;
     result
   }
 
@@ -355,7 +360,8 @@ impl<K: Kernel> Driver<K> {
     self.ops.next_ended().is_some() || self.sockets.has_closed()
   }
 
-  /// Stops the ring if the kernel has lost a completion.
+  /// Stops the ring if the kernel has lost a completion, and says so if it was
+  /// stopped before.
   #[inline]
   fn look_for_losses(&mut self) -> Result<(), TurnError> {
     if self.instance.completions().lost() != 0 {
