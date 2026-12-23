@@ -50,6 +50,9 @@ fn new_builds_the_default_classes() {
   );
   assert_eq!(pool.slot_align(), 4096);
   assert!(pool.arena_align().is_power_of_two() && pool.arena_align() >= 4096);
+  assert!(!pool.zeroize_on_return());
+  let wiping = LocalSlabPool::new(PoolConfig::new().with_zeroize_on_return(true)).unwrap();
+  assert!(wiping.zeroize_on_return());
 }
 
 #[test]

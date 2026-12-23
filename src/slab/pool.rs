@@ -179,6 +179,13 @@ impl LocalSlabPool {
     self.0.oversize_fallbacks()
   }
 
+  /// Whether a lease of this pool wipes the bytes that it committed before its
+  /// memory returns.
+  #[inline]
+  pub fn zeroize_on_return(&self) -> bool {
+    self.0.zeroize_on_return()
+  }
+
   /// The slot alignment, in bytes.
   #[inline]
   pub fn slot_align(&self) -> usize {
