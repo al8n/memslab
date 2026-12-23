@@ -417,6 +417,24 @@ jobs:
           -- cargo -Zbuild-std test -p memslab-uring --lib --target x86_64-unknown-linux-gnu
           -- --exact driver::tests::a_receive_brings_everything_and_then_the_end
 
+  # What the ring takes for each step of an echo, in instructions. The toolchain is
+  # pinned, so the numbers depend on the source alone.
+  count:
+    name: count
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and Valgrind
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+      - name: Every step of an echo
+        run: python3 ci/count_steps.py --toolchain "$TOOLCHAIN"
+
   # The model of the ring, under AddressSanitizer. The bytes choose what the ring
   # is asked for and what the simulated kernel does.
   fuzz:
