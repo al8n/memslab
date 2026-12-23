@@ -16,19 +16,21 @@
 //! their numbers.
 
 use core::{fmt::Write as _, time::Duration};
-use std::{io::Write as _, sync::Arc, thread::JoinHandle};
+use std::{collections::BTreeMap, io::Write as _, sync::Arc, thread::JoinHandle};
 
+use memslab::{LocalSlabPool, PoolConfig};
 use rustix::{
   event::PollFlags,
   io::Errno,
   io_uring::{
-    IoringCqeFlags, IoringEnterFlags, IoringOp, IoringRecvFlags, IoringSqFlags,
-    addr_or_splice_off_in_union, io_uring_ptr, io_uring_sqe, io_uring_user_data, ioprio_union,
-    len_union, off_or_addr2_union,
+    IoringCqeFlags, IoringEnterFlags, IoringRecvFlags, IoringSqFlags, io_uring_sqe, ioprio_union,
+    off_or_addr2_union,
   },
 };
 
 use crate::{
+  config::RingConfig,
+  driver::{Driver, Happened},
   entry,
   instance::{Instance, Sizes},
   kernel::{
@@ -36,6 +38,8 @@ use crate::{
     linux::Linux,
     sim::{Release, Sim, SimFd},
   },
+  ops::{Key, Work},
+  ring::Wait,
 };
 
 /// What a script needs from the world around its ring.
@@ -44,14 +48,14 @@ trait World: Kernel {
   fn release(&self) -> Release;
 
   /// A new counter at zero: ready to be read once somebody has added to it.
-  fn counter(&self) -> Self::Fd;
+  fn new_counter(&self) -> Self::Fd;
   /// Adds one to a counter.
   fn signal(&self, counter: &Self::Fd);
   /// Adds one to a counter while the ring waits. What it returns is dropped
   /// after the wait.
   fn signal_soon(&self, counter: &Arc<Self::Fd>) -> Soon;
   /// Takes what a counter holds, or nothing at zero.
-  fn take(&self, counter: &Self::Fd) -> Option<u64>;
+  fn empty(&self, counter: &Self::Fd) -> Option<u64>;
 
   /// Both ends of a new stream.
   fn stream(&self) -> (Self::Fd, Self::Fd);
@@ -79,8 +83,8 @@ impl World for Sim {
     Sim::release(self)
   }
 
-  fn counter(&self) -> SimFd {
-    Sim::counter(self)
+  fn new_counter(&self) -> SimFd {
+    Sim::new_counter(self)
   }
 
   fn signal(&self, counter: &SimFd) {
@@ -92,8 +96,8 @@ impl World for Sim {
     Soon(None)
   }
 
-  fn take(&self, counter: &SimFd) -> Option<u64> {
-    Sim::take(self, counter)
+  fn empty(&self, counter: &SimFd) -> Option<u64> {
+    Sim::empty(self, counter)
   }
 
   fn stream(&self) -> (SimFd, SimFd) {
@@ -122,13 +126,12 @@ mod real {
   };
 
   use rustix::{
-    event::{EventfdFlags, eventfd},
     io::{Errno, read, write},
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
     system::uname,
   };
 
-  use super::{Linux, Release, Soon, World};
+  use super::{Kernel, Linux, Release, Soon, World};
 
   /// How long the other side takes: long enough for the ring to be waiting.
   const SOON: Duration = Duration::from_millis(50);
@@ -145,8 +148,8 @@ mod real {
       Release::of(numbers.next().unwrap(), numbers.next().unwrap())
     }
 
-    fn counter(&self) -> OwnedFd {
-      eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap()
+    fn new_counter(&self) -> OwnedFd {
+      self.counter().unwrap()
     }
 
     fn signal(&self, counter: &OwnedFd) {
@@ -161,10 +164,9 @@ mod real {
       })))
     }
 
-    fn take(&self, counter: &OwnedFd) -> Option<u64> {
-      let mut count = [0; 8];
-      match read(counter, &mut count) {
-        Ok(8) => Some(u64::from_ne_bytes(count)),
+    fn empty(&self, counter: &OwnedFd) -> Option<u64> {
+      match self.take(counter) {
+        Ok(count) => Some(count),
         Err(Errno::AGAIN) => None,
         other => panic!("not what a counter answers: {other:?}"),
       }
@@ -247,9 +249,10 @@ impl<W: World> Rig<W> {
   }
 
   fn call(&mut self, at_least: u32, flags: IoringEnterFlags, within: Option<Duration>) {
+    let submit = self.ring().submissions().waiting();
     // SAFETY: every script keeps the memory that its entries name, and has no
-    // reference to it, until it has seen their last completions, or for good.
-    let answer = unsafe { self.ring().enter(at_least, flags, within) };
+    // reference to it, until it has seen their last completions.
+    let answer = unsafe { self.ring().enter(submit, at_least, flags, within) };
     match answer {
       Ok(taken) => self.note(format!("enter: took {taken}")),
       Err(errno) => self.note(format!("enter: {}", name(errno))),
@@ -332,16 +335,16 @@ fn run<W: World>(world: W, sizes: Sizes, script: fn(&mut Rig<W>)) -> Vec<String>
 
 /// Holds the trace of a script over the simulated kernel against its trace over
 /// the real one.
-fn compare(name: &str, sizes: Sizes, simulated: fn(&mut Rig<Sim>), real: fn(&mut Rig<Linux>)) {
+fn compare(name: &str, simulated: fn(Sim) -> Vec<String>, real: fn(Linux) -> Vec<String>) {
   if cfg!(any(miri, memslab_msan)) {
     for release in Release::ALL {
-      run(Sim::new(release), sizes, simulated);
+      simulated(Sim::new(release));
     }
     return;
   }
   let release = Linux.release();
-  let expected = run(Sim::new(release), sizes, simulated);
-  let found = run(Linux, sizes, real);
+  let expected = simulated(Sim::new(release));
+  let found = real(Linux);
   let mut report = format!("script {name}, as {release:?}\n");
   for line in 0..expected.len().max(found.len()) {
     let [simulated, real] =
@@ -354,7 +357,7 @@ fn compare(name: &str, sizes: Sizes, simulated: fn(&mut Rig<Sim>), real: fn(&mut
   assert!(expected == found, "the two kernels differ:\n{report}");
 }
 
-/// Declares the scripts, each with the sizes of its ring.
+/// Declares the scripts for a bare instance, each with the sizes of its queues.
 macro_rules! scripts {
   ($($(#[$meta:meta])* fn $name:ident($rig:ident, $sizes:expr) $body:block)*) => {
     $(
@@ -362,13 +365,18 @@ macro_rules! scripts {
       #[test]
       fn $name() {
         fn script<W: World>($rig: &mut Rig<W>) $body
-        compare(stringify!($name), $sizes, script::<Sim>, script::<Linux>);
+        compare(
+          stringify!($name),
+          |world| run(world, $sizes, script::<Sim>),
+          |world| run(world, $sizes, script::<Linux>),
+        );
       }
     )*
   };
 }
 
-/// Reads into `into`, once.
+/// Reads into `into`, once. With `wait_first` it waits for the socket before
+/// the first try, too.
 fn receive(fd: i32, into: &mut Box<[u8; 8]>, wait_first: bool, user_data: u64) -> io_uring_sqe {
   let flags = if wait_first {
     IoringRecvFlags::POLL_FIRST
@@ -376,15 +384,8 @@ fn receive(fd: i32, into: &mut Box<[u8; 8]>, wait_first: bool, user_data: u64) -
     IoringRecvFlags::empty()
   };
   io_uring_sqe {
-    opcode: IoringOp::Recv,
-    fd,
     ioprio: ioprio_union { recv_flags: flags },
-    addr_or_splice_off_in: addr_or_splice_off_in_union {
-      addr: io_uring_ptr::new(into.as_mut_ptr().cast()),
-    },
-    len: len_union { len: 8 },
-    user_data: io_uring_user_data::from_u64(user_data),
-    ..io_uring_sqe::default()
+    ..entry::receive(fd, into.as_mut_ptr(), 8, user_data)
   }
 }
 
@@ -420,7 +421,7 @@ scripts! {
   /// An entry that the kernel refuses completes with an error, and does not
   /// hold up the ones behind it.
   fn refused_entries(rig, SIZES) {
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     rig.push(entry::nop(1));
     rig.push(io_uring_sqe {
@@ -445,9 +446,9 @@ scripts! {
   /// A poll completes once: at once if the file is ready, and otherwise in the
   /// ring's next call after it is. Until then a flag says that there is work.
   fn poll(rig, SIZES) {
-    let ready = rig.world.counter();
+    let ready = rig.world.new_counter();
     rig.world.signal(&ready);
-    let idle = rig.world.counter();
+    let idle = rig.world.new_counter();
     let numbers = [&ready, &idle].map(|fd| rig.world.number(fd));
     rig.push(entry::poll(numbers[0], PollFlags::IN, 1));
     rig.push(entry::poll(numbers[1], PollFlags::IN, 2));
@@ -462,14 +463,14 @@ scripts! {
     rig.world.signal(&idle);
     rig.turn();
     rig.reap();
-    let taken = [&ready, &idle].map(|fd| rig.world.take(fd));
+    let taken = [&ready, &idle].map(|fd| rig.world.empty(fd));
     rig.note(format!("taken: {taken:?}"));
   }
 
   /// A cancel has a completion of its own, and its target ends with one that
   /// says so. A target that is over, or never was, is not found.
   fn cancel(rig, SIZES) {
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.turn();
@@ -494,7 +495,7 @@ scripts! {
   /// A cancel in front of its target finds nothing, and the target goes on. One
   /// behind it ends it.
   fn cancel_in_one_batch(rig, SIZES) {
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     rig.push(entry::cancel(2, 1));
     rig.push(entry::poll(fd, PollFlags::IN, 2));
@@ -510,7 +511,7 @@ scripts! {
   /// A cancel wins over an event that has happened, as long as the target has
   /// not completed.
   fn cancel_of_a_woken_poll(rig, SIZES) {
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.turn();
@@ -549,7 +550,7 @@ scripts! {
 
   /// One entry cancels everything, and says how much that was.
   fn cancel_everything(rig, SIZES) {
-    let counters = [(); 5].map(|()| rig.world.counter());
+    let counters = [(); 5].map(|()| rig.world.new_counter());
     for (number, counter) in (1..).zip(&counters) {
       let fd = rig.world.number(counter);
       rig.push(entry::poll(fd, PollFlags::IN, number));
@@ -567,7 +568,7 @@ scripts! {
   /// A signal from another thread ends a wait. The counter is ready until
   /// somebody takes what it holds.
   fn wake(rig, SIZES) {
-    let counter = Arc::new(rig.world.counter());
+    let counter = Arc::new(rig.world.new_counter());
     let fd = rig.world.number(&counter);
     for (number, within) in [(1, None), (2, Some(Duration::MAX)), (3, Some(Duration::from_secs(60)))] {
       rig.push(entry::poll(fd, PollFlags::IN, number));
@@ -575,7 +576,7 @@ scripts! {
       rig.enter(1, within);
       drop(soon);
       rig.reap();
-      let taken = rig.world.take(&counter);
+      let taken = rig.world.empty(&counter);
       rig.note(format!("taken: {taken:?}"));
     }
     rig.world.signal(&counter);
@@ -589,7 +590,7 @@ scripts! {
   /// to report: neither an entry taken, nor a completion.
   fn wait_in_vain(rig, SIZES) {
     rig.enter(1, Some(BRIEFLY));
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.enter(1, Some(BRIEFLY));
@@ -617,7 +618,7 @@ scripts! {
   /// How many deferred items one call runs, and how the flag tells that some
   /// are left.
   fn many_deferred_items(rig, Sizes { submissions: 128, completions: 256 }) {
-    let counter = rig.world.counter();
+    let counter = rig.world.new_counter();
     let fd = rig.world.number(&counter);
     for wait in [0, 30] {
       for number in 1..=100 {
@@ -638,7 +639,7 @@ scripts! {
         rig.turn();
         rig.count();
       }
-      rig.world.take(&counter);
+      rig.world.empty(&counter);
     }
   }
 
@@ -682,7 +683,7 @@ scripts! {
   /// A connection that is closed while another operation waits for ever is
   /// closed for its peer too.
   fn close_beside_a_poll(rig, SIZES) {
-    let idle = rig.world.counter();
+    let idle = rig.world.new_counter();
     let idle_fd = rig.world.number(&idle);
     rig.push(entry::poll(idle_fd, PollFlags::IN, 1));
     rig.turn();
@@ -733,5 +734,276 @@ scripts! {
     rig.ring = None;
     let ends = rig.world.ends(&far);
     rig.note(format!("the far end sees the end: {ends}"));
+  }
+}
+
+/// A whole ring under a script, and what the script has seen.
+struct Stage<W: World> {
+  world: W,
+  /// `None` once the script has ended it.
+  ring: Option<Driver<W>>,
+  trace: Vec<String>,
+}
+
+impl<W: World> Stage<W> {
+  fn note(&mut self, line: impl Into<String>) {
+    self.trace.push(line.into());
+  }
+
+  fn ring(&mut self) -> &mut Driver<W> {
+    self.ring.as_mut().unwrap()
+  }
+
+  /// A socket of the ring, and its other end.
+  fn adopt(&mut self) -> (Key, W::Fd) {
+    let (near, far) = self.world.stream();
+    match self.ring().adopt(near) {
+      Ok(socket) => (socket, far),
+      Err(_) => panic!("the ring has no place left"),
+    }
+  }
+
+  /// Waits until `socket` can be read, once or again and again.
+  fn poll(&mut self, socket: Key, standing: bool, token: u64) -> Key {
+    let events = PollFlags::IN;
+    let work = Work::Poll { events, standing };
+    self.ring().start(work, Some(socket), token, None).unwrap()
+  }
+
+  fn turn(&mut self, wait: Wait) {
+    let answer = self.ring().turn(wait);
+    let in_kernel = self.ring().in_kernel();
+    self.note(format!("turn: {answer:?}, {in_kernel} in the kernel"));
+  }
+
+  /// Reads every event. Those of the operations are noted by their numbers,
+  /// since nobody promises their order. The others come behind them.
+  fn events(&mut self) {
+    let (mut ops, mut others) = (BTreeMap::<u64, Vec<String>>::new(), Vec::new());
+    while let Some(happened) = self.ring().next() {
+      let (token, event) = match happened {
+        Happened::Went { token, result, .. } => (token, format!("goes on after {result:#x}")),
+        Happened::Ended {
+          token,
+          result,
+          lease,
+          ..
+        } => {
+          let result = result.map_or_else(name, |result| format!("{result:#x}"));
+          let data = lease.map(|lease| lease.data().to_vec());
+          (token, format!("ends with {result}, {data:?}"))
+        }
+        Happened::Closed { token } => {
+          others.push(format!("closed {token}"));
+          continue;
+        }
+        Happened::Woken => {
+          others.push("woken".to_owned());
+          continue;
+        }
+      };
+      ops.entry(token).or_default().push(event);
+    }
+    self.note(format!("events: {ops:?} {others:?}"));
+    assert_eq!(self.ring().strays(), 0);
+  }
+
+  /// Reads every event, and notes only how many there were.
+  fn count_events(&mut self) {
+    let mut count = 0;
+    while self.ring().next().is_some() {
+      count += 1;
+    }
+    self.note(format!("events: {count} of them"));
+  }
+}
+
+/// Runs `script` over a ring for `ops` operations. Returns what it saw.
+fn stage<W: World>(world: W, ops: u32, script: fn(&mut Stage<W>)) -> Vec<String> {
+  let sizes = RingConfig::new(ops, 8).with_rx(1).resolve(0).unwrap();
+  let mut stage = Stage {
+    ring: Some(Driver::new(world.clone(), &sizes).unwrap()),
+    world,
+    trace: Vec::new(),
+  };
+  script(&mut stage);
+  stage.trace
+}
+
+/// Declares the scripts for a whole ring, each with the number of its
+/// operations.
+macro_rules! ring_scripts {
+  ($($(#[$meta:meta])* fn $name:ident($stage:ident, $ops:expr) $body:block)*) => {
+    $(
+      $(#[$meta])*
+      #[test]
+      fn $name() {
+        fn script<W: World>($stage: &mut Stage<W>) $body
+        compare(
+          stringify!($name),
+          |world| stage(world, $ops, script::<Sim>),
+          |world| stage(world, $ops, script::<Linux>),
+        );
+      }
+    )*
+  };
+}
+
+ring_scripts! {
+  /// One operation is cancelled in the kernel, one before it gets there, and one
+  /// after it is over.
+  fn ring_cancel(stage, 8) {
+    let (socket, far) = stage.adopt();
+    let first = stage.poll(socket, false, 1);
+    stage.turn(Wait::now());
+    let second = stage.poll(socket, false, 2);
+    let cancelled = [first, second].map(|op| stage.ring().cancel(op));
+    stage.note(format!("cancelled: {cancelled:?}"));
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    let third = stage.poll(socket, false, 3);
+    stage.turn(Wait::now());
+    stage.world.send(&far, b"x");
+    stage.turn(Wait::forever());
+    let cancelled = stage.ring().cancel(third);
+    stage.turn(Wait::now());
+    stage.events();
+    let again = stage.ring().cancel(third);
+    stage.note(format!("cancelled: {cancelled}, and once more: {again}"));
+  }
+
+  /// An operation that goes on is written again after each completion, until it
+  /// is cancelled between two of them.
+  fn ring_standing_poll(stage, 8) {
+    let (socket, far) = stage.adopt();
+    let op = stage.poll(socket, true, 1);
+    stage.turn(Wait::now());
+    stage.world.send(&far, b"x");
+    for _ in 0..3 {
+      stage.turn(Wait::forever());
+      stage.events();
+    }
+    stage.turn(Wait::now());
+    stage.ring().cancel(op);
+    stage.turn(Wait::now());
+    stage.events();
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+  }
+
+  /// The peer sees the end when the last operation is over, and not before.
+  fn ring_close(stage, 8) {
+    let (socket, far) = stage.adopt();
+    let (idle, idle_far) = stage.adopt();
+    stage.poll(idle, false, 9);
+    stage.poll(socket, false, 1);
+    stage.poll(socket, true, 2);
+    stage.turn(Wait::now());
+    stage.poll(socket, false, 3);
+    let closed = stage.ring().close(socket, 4);
+    let goes_on = stage.world.goes_on(&far);
+    stage.note(format!("closed: {closed}, the far end goes on: {goes_on}"));
+    stage.turn(Wait::now());
+    stage.events();
+    stage.turn(Wait::now());
+    stage.events();
+    let ends = stage.world.ends(&far);
+    let goes_on = stage.world.goes_on(&idle_far);
+    stage.note(format!("the far end sees the end: {ends}, the other goes on: {goes_on}"));
+  }
+
+  /// The kernel writes into a pool's slot, and the lease holds what it wrote.
+  fn ring_read(stage, 8) {
+    let pool = LocalSlabPool::new(PoolConfig::new()).unwrap();
+    let (class, _) = pool.classes().next().unwrap();
+    let (socket, far) = stage.adopt();
+    for (token, bytes) in [(1, &b"some bytes"[..]), (2, &b"and more"[..])] {
+      let lease = pool.checkout_slot(class);
+      stage.ring().start(Work::Read, Some(socket), token, lease).unwrap();
+      stage.turn(Wait::now());
+      stage.events();
+      stage.world.send(&far, bytes);
+      stage.turn(Wait::forever());
+      stage.events();
+    }
+    let lease = pool.checkout_slot(class);
+    let read = stage.ring().start(Work::Read, Some(socket), 3, lease).unwrap();
+    stage.turn(Wait::now());
+    stage.ring().cancel(read);
+    stage.turn(Wait::forever());
+    stage.turn(Wait::now());
+    stage.events();
+    drop(far);
+    let lease = pool.checkout_slot(class);
+    stage.ring().start(Work::Read, Some(socket), 4, lease).unwrap();
+    stage.turn(Wait::forever());
+    stage.events();
+  }
+
+  /// A wake from another thread while the ring waits, and one before it does.
+  fn ring_wake(stage, 8) {
+    let counter = Arc::clone(stage.ring().counter());
+    let soon = stage.world.signal_soon(&counter);
+    stage.turn(Wait::forever());
+    drop(soon);
+    stage.events();
+    stage.world.signal(&counter);
+    stage.world.signal(&counter);
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+  }
+
+  /// More operations than one call submits, and more cancels than can be under
+  /// way at once.
+  fn ring_many(stage, 300) {
+    let (socket, far) = stage.adopt();
+    let ops: Vec<Key> = (0..300).map(|token| stage.poll(socket, false, token)).collect();
+    stage.turn(Wait::now());
+    stage.count_events();
+    for op in &ops {
+      assert!(stage.ring().cancel(*op));
+    }
+    for _ in 0..12 {
+      stage.turn(Wait::now());
+      stage.count_events();
+    }
+    for token in 0..300 {
+      stage.poll(socket, false, token);
+    }
+    stage.turn(Wait::now());
+    stage.world.send(&far, b"x");
+    stage.turn(Wait::now().at_least(50));
+    stage.count_events();
+    for _ in 0..16 {
+      stage.turn(Wait::now());
+      stage.count_events();
+    }
+  }
+
+  /// A ring that is finished, and one that is dropped, with everything in
+  /// flight.
+  fn ring_end(stage, 8) {
+    let (socket, far) = stage.adopt();
+    let (closing, closing_far) = stage.adopt();
+    for (token, socket) in [(1, socket), (2, closing)] {
+      stage.poll(socket, false, token);
+      stage.poll(socket, true, 10 + token);
+    }
+    stage.turn(Wait::now());
+    stage.poll(socket, false, 3);
+    stage.ring().close(closing, 4);
+    let left = stage.ring().finish(Duration::from_secs(1));
+    let ends = stage.world.ends(&closing_far);
+    let goes_on = stage.world.goes_on(&far);
+    stage.note(format!("left: {left}, ends: {ends}, goes on: {goes_on}"));
+    stage.poll(socket, true, 5);
+    stage.turn(Wait::now());
+    stage.ring = None;
+    let ends = stage.world.ends(&far);
+    stage.note(format!("the far end sees the end: {ends}"));
   }
 }
