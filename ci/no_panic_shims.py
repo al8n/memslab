@@ -3,13 +3,14 @@
 # is byte-identical at `7485974`, the head of the branch that merged as it).
 # memslab changed this header and the two sentences of the docstring that
 # described memspan's shims, and added `--exe PATH`, which skips the build and
-# checks a binary built already (locally, through `cargo-slot`). The rest of
-# the code is memspan's.
+# checks a binary built already (locally, through `cargo-slot`), and `--package
+# NAME`, for the shims of another crate. The rest of the code is memspan's.
 """Link the no-panic shims in release, run them, and find each in the binary.
 
 Run with `python3 ci/no_panic_shims.py` from `.github/workflows/ci.yml`'s
 `no-panic` job, once per LTO shape: the job sets `CARGO_PROFILE_RELEASE_LTO`
-for the fat one. `--selftest` proves the symbol reading bites, with no build.
+for the fat one. `.github/workflows/uring.yml` runs it for the shims of
+memslab-uring. `--selftest` proves the symbol reading bites, with no build.
 
 # What the link proves, and what this adds
 
@@ -50,13 +51,19 @@ import sys
 PACKAGE = "no-panic-shims"
 CRATE = "no_panic_shims"
 
-# `_ZN` <crate> <shim> `17h` <hash> `E`: the legacy mangling of a function at the
-# crate root, each name preceded by its length.
-LEGACY_PREFIX = f"_ZN{len(CRATE)}{CRATE}"
-LEGACY_HASH = re.compile(r"17h[0-9a-f]{16}E")
 
-# `_RNvC` [disambiguator] <crate> <shim>: the v0 mangling of the same.
-V0_PREFIX = re.compile(rf"_RNvC(?:s[0-9A-Za-z]*_)?{len(CRATE)}{CRATE}")
+def prefixes(crate: str) -> tuple[str, re.Pattern[str]]:
+    """What the mangled name of a function at the root of `crate` starts with."""
+    # `_ZN` <crate> <shim> `17h` <hash> `E`: the legacy mangling, each name
+    # preceded by its length.
+    legacy = f"_ZN{len(crate)}{crate}"
+    # `_RNvC` [disambiguator] <crate> <shim>: the v0 mangling of the same.
+    v0 = re.compile(rf"_RNvC(?:s[0-9A-Za-z]*_)?{len(crate)}{crate}")
+    return legacy, v0
+
+
+LEGACY_PREFIX, V0_PREFIX = prefixes(CRATE)
+LEGACY_HASH = re.compile(r"17h[0-9a-f]{16}E")
 
 LENGTH = re.compile(r"[1-9][0-9]*")
 
@@ -287,14 +294,23 @@ def selftest() -> int:
 
 
 def main() -> int:
+    global PACKAGE, CRATE, LEGACY_PREFIX, V0_PREFIX
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--package",
+        metavar="NAME",
+        default=PACKAGE,
+        help="the package with the shims, instead of memslab's own",
+    )
     parser.add_argument(
         "--exe",
         metavar="PATH",
         help="check this binary, built already, instead of building one",
     )
     args = parser.parse_args()
+    PACKAGE, CRATE = args.package, args.package.replace("-", "_")
+    LEGACY_PREFIX, V0_PREFIX = prefixes(CRATE)
     return selftest() if args.selftest else check(args.exe)
 
 

@@ -1,0 +1,29 @@
+# The modules on which `unsafe_code` may be lowered: one module path per line,
+# written `a::b` from the crate root, with no leading `crate::`. `#` starts a
+# comment. `ci/unsafe_check.py` reads this list.
+
+# The ring's own logic: the calls that hand entries to the kernel, whose promise
+# is that the memory they name stays valid, and the commit of what the kernel
+# has written into a lease.
+driver
+
+# The setup: the pointers into the shared memory, from offsets that were tested,
+# and the registrations.
+instance
+
+# The queues in the shared memory: raw pointers and atomics.
+queue
+
+# The trait of the system calls, which declares some of them `unsafe`.
+kernel
+
+# The system calls.
+kernel::linux
+
+# The kernel of the tests, in user space. It writes where entries say, as the
+# real one does.
+kernel::sim
+
+# The scripts that hold the two kernels against each other. They hand entries to
+# a bare instance.
+conformance
