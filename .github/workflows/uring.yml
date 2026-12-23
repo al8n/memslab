@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - 'memslab-uring/**'
+      - 'memslab-seal/**'
       - 'src/**'
       - 'Cargo.toml'
       - 'ci/**'
@@ -93,6 +94,11 @@ jobs:
           log="$(mktemp)"
           cargo test -p memslab-uring --tests 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      # In a build for debugging it is thirty thousand, which every machine below
+      # runs too.
+      - name: A million messages, and no allocation
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p memslab-uring --test million -- --nocapture
       - name: The documentation's example
         shell: bash
         run: |

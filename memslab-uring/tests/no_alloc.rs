@@ -4,61 +4,21 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-  alloc::{GlobalAlloc, Layout, System},
-  cell::Cell,
   net::{Shutdown, SocketAddr, TcpListener},
   os::fd::OwnedFd,
   time::Duration,
 };
 
 use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
+use memslab_seal::{OnAllocation, Sealable, seal};
 use memslab_uring::{Event, RecvEnd, Ring, RingConfig, SubmitError, TxBuf, Wait};
 use rustix::{
   io::{read, write},
   net::{AddressFamily, SocketFlags, SocketType, accept_with, connect, socket_with, socketpair},
 };
 
-/// The system's allocator, which counts what the calling thread asks it for.
-struct Counting;
-
-thread_local! {
-  static COUNT: Cell<u64> = const { Cell::new(0) };
-}
-
-fn count() {
-  // Not at the end of the thread, when the counter may be gone.
-  let _ = COUNT.try_with(|count| count.set(count.get() + 1));
-}
-
-// SAFETY: every method hands its arguments to the system's allocator, and gives
-// back what that returns.
-unsafe impl GlobalAlloc for Counting {
-  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    count();
-    // SAFETY: the caller's.
-    unsafe { System.alloc(layout) }
-  }
-
-  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-    count();
-    // SAFETY: the caller's.
-    unsafe { System.alloc_zeroed(layout) }
-  }
-
-  unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-    count();
-    // SAFETY: the caller's.
-    unsafe { System.realloc(at, layout, size) }
-  }
-
-  unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-    // SAFETY: the caller's.
-    unsafe { System.dealloc(at, layout) }
-  }
-}
-
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Sealable = Sealable::system();
 
 fn stream() -> (OwnedFd, OwnedFd) {
   let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
@@ -93,12 +53,10 @@ fn next(ring: &mut Ring) -> Event {
 
 #[test]
 fn a_ring_allocates_nothing_after_its_creation() {
-  let before = COUNT.get();
   let pool = pool(8);
   let mut ring = Ring::new(&RingConfig::new(8, 4), &pool).unwrap();
-  assert!(COUNT.get() > before, "the counter counts");
 
-  let before = COUNT.get();
+  let seal = seal(OnAllocation::Count).unwrap();
   let waker = ring.waker();
   for round in 0..100 {
     let mut places = [None; 4];
@@ -128,7 +86,7 @@ fn a_ring_allocates_nothing_after_its_creation() {
     assert_eq!(ring.stats().strays, 0);
   }
   ring.finish(Duration::from_secs(1)).unwrap();
-  assert_eq!(COUNT.get(), before);
+  assert_eq!(seal.count(), 0);
 }
 
 /// Receives that find buffers, wait for them, end and are cancelled, and buffers
@@ -141,7 +99,7 @@ fn receiving_allocates_nothing() {
   let mut ring = Ring::new(&config, &pool).unwrap();
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
-  let before = COUNT.get();
+  let seal = seal(OnAllocation::Count).unwrap();
   for round in 0..100 {
     let ends = || {
       if round % 2 == 0 {
@@ -192,7 +150,7 @@ fn receiving_allocates_nothing() {
     }
   }
   ring.finish(Duration::from_secs(1)).unwrap();
-  assert_eq!(COUNT.get(), before);
+  assert_eq!(seal.count(), 0);
 }
 
 /// Sends of every kind: some that wait for room, some that go on, one that is
@@ -209,7 +167,7 @@ fn sending_allocates_nothing() {
   lease.extend_from_slice(&[7; 3000]).unwrap();
   let mut some = vec![0; 100_000];
 
-  let before = COUNT.get();
+  let seal = seal(OnAllocation::Count).unwrap();
   for round in 0..20 {
     let (near, far) = stream();
     let socket = ring.adopt(near).unwrap();
@@ -268,7 +226,7 @@ fn sending_allocates_nothing() {
     assert!(matches!(next(&mut ring), Event::Closed { .. }));
   }
   ring.finish(Duration::from_secs(1)).unwrap();
-  assert_eq!(COUNT.get(), before);
+  assert_eq!(seal.count(), 0);
 }
 
 /// One message for eight connections: no copy of it, and no block for its readers.
@@ -286,7 +244,7 @@ fn one_message_to_many_allocates_nothing() {
     .collect();
   let mut got = [0; 4096];
 
-  let before = COUNT.get();
+  let seal = seal(OnAllocation::Count).unwrap();
   for round in 0..100 {
     let mut lease = pool.checkout_slot(class).unwrap();
     lease.extend_from_slice(&[round; 3000]).unwrap();
@@ -305,7 +263,7 @@ fn one_message_to_many_allocates_nothing() {
     }
   }
   ring.finish(Duration::from_secs(1)).unwrap();
-  assert_eq!(COUNT.get(), before);
+  assert_eq!(seal.count(), 0);
 }
 
 /// Accepts that bring a connection, and one that is cancelled.
@@ -317,7 +275,7 @@ fn accepting_allocates_nothing() {
   let address: SocketAddr = listener.local_addr().unwrap();
   let listener = ring.adopt(listener.into()).unwrap();
 
-  let before = COUNT.get();
+  let seal = seal(OnAllocation::Count).unwrap();
   for round in 0..50 {
     let accept = ring.accept(listener, 1).unwrap();
     let flags = SocketFlags::CLOEXEC;
@@ -342,5 +300,5 @@ fn accepting_allocates_nothing() {
     ));
   }
   ring.finish(Duration::from_secs(1)).unwrap();
-  assert_eq!(COUNT.get(), before);
+  assert_eq!(seal.count(), 0);
 }
