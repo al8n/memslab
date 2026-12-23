@@ -383,6 +383,11 @@ shims! {
     pool.oversize_fallbacks()
   }
 
+  /// `zeroize_on_return`.
+  fn shim_slab_zeroize_on_return(pool: &LocalSlabPool) -> bool {
+    pool.zeroize_on_return()
+  }
+
   /// `slot_align`.
   fn shim_slab_slot_align(pool: &LocalSlabPool) -> usize {
     pool.slot_align()
@@ -1058,6 +1063,8 @@ struct Policy {
   never: bool,
   /// The limit on one heap allocation.
   max_heap_len: usize,
+  /// Its leases wipe what they committed.
+  zeroize: bool,
 }
 
 impl Policy {
@@ -1189,6 +1196,10 @@ fn call_every_slab_shim(
   expect(
     "shim_slab_oversize_fallbacks",
     shim_slab_oversize_fallbacks(black_box(pool)) == pool.oversize_fallbacks(),
+  );
+  expect(
+    "shim_slab_zeroize_on_return",
+    shim_slab_zeroize_on_return(black_box(pool)) == policy.zeroize,
   );
   expect(
     "shim_slab_slot_align",
@@ -1740,6 +1751,7 @@ fn main() -> ExitCode {
         let policy = Policy {
           never: fallback == HeapFallback::Never,
           max_heap_len: usize::try_from(max_heap_len).expect("a u32 limit fits a usize here"),
+          zeroize,
         };
         for len in [0, 1, 100, 4096] {
           for heap in [false, true] {

@@ -14,7 +14,7 @@
 - With `std` on Linux, `LocalSlabPool` maps its arenas itself, each as private anonymous memory with a page without access behind it. Every other build takes them from the global allocator.
 - `PoolConfig::with_prefault`, which touches every page of the arenas while the pool is built, and `PoolConfig::with_lock`, which locks mapped arenas into memory. `BuildError::Lock`, with its payload `LockRefused`, says how much memory the lock needed and how much the process may lock; `BuildError::LockUnsupported` is the refusal of a pool whose arenas are not mapped.
 - `ResolvedConfig::footprint`: every byte that a pool will take, before it is built.
-- `LocalSlabPool::checkout_slot`: a slot or nothing, never a heap lease.
+- `LocalSlabPool::checkout_slot`: a slot or nothing, never a heap lease. `LocalSlabPool::zeroize_on_return`: whether the pool's leases wipe what they committed.
 - `LocalSlabPool::trim`, and its report `Trimmed`: the memory of free slots goes back to the system, in the whole pages that no other slot touches.
 - The constants `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
 - The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size, and on Linux with `mm` and `process` too, for the mapped arenas.
