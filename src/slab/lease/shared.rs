@@ -85,24 +85,24 @@ impl SlabLease {
   /// heap buffer.
   #[inline]
   pub fn into_shared(mut self) -> Result<SharedLease, SlabLease> {
-    let Backing::Slab(_, class) = self.backing else {
-      return Err(self);
-    };
-    let Backing::Slab(slot, _) = mem::replace(&mut self.backing, Backing::Detached) else {
-      return Err(self);
-    };
-    match self.pool.arenas.share(slot, class) {
-      // This lease is detached now, so its drop touches no byte.
-      Ok(share) => Ok(SharedLease {
-        share: Some(share),
-        head: self.head,
-        end: self.end,
-        hwm: self.hwm,
-        pool: Rc::clone(&self.pool),
-      }),
-      // Unreachable: the slot is of this pool, and nobody has shared it.
-      Err(slot) => {
-        self.backing = Backing::Slab(slot, class);
+    match mem::replace(&mut self.backing, Backing::Detached) {
+      Backing::Slab(slot, class) => match self.pool.arenas.share(slot, class) {
+        // This lease is detached now, so its drop touches no byte.
+        Ok(share) => Ok(SharedLease {
+          share: Some(share),
+          head: self.head,
+          end: self.end,
+          hwm: self.hwm,
+          pool: Rc::clone(&self.pool),
+        }),
+        // Unreachable: the slot is of this pool, and nobody has shared it.
+        Err(slot) => {
+          self.backing = Backing::Slab(slot, class);
+          Err(self)
+        }
+      },
+      other => {
+        self.backing = other;
         Err(self)
       }
     }
