@@ -1,4 +1,5 @@
-//! The errors. Each one says what is missing, or what the system answered.
+//! The errors. Each one says what is missing, what the system answered, or
+//! which number is out of range.
 
 use core::fmt;
 
@@ -11,6 +12,16 @@ use rustix::io::Errno;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SetupError {
+  /// The configuration asks for something that no ring can have.
+  #[error("{0}")]
+  Config(RingConfigError),
+  /// The allocator refused one of the ring's tables.
+  #[error("{0}")]
+  Memory(OutOfMemory),
+  /// The process may not have as many descriptors open as the ring has places
+  /// for sockets.
+  #[error("{0}")]
+  Descriptors(DescriptorLimit),
   /// The kernel has no io_uring: it is too old, or was built without it.
   #[error("this kernel has no io_uring")]
   Unsupported,
@@ -113,6 +124,8 @@ pub enum Step {
   ReadAffinity,
   /// Keeping the kernel's worker threads on those processors.
   PinWorkers,
+  /// Creating the counter that lets another thread wake the ring.
+  Waker,
 }
 
 impl fmt::Display for Step {
@@ -124,8 +137,189 @@ impl fmt::Display for Step {
       Self::LimitWorkers => "to limit the ring's worker threads",
       Self::ReadAffinity => "to say which processors this thread may use",
       Self::PinWorkers => "to pin the ring's worker threads",
+      Self::Waker => "to create the ring's waker",
     })
   }
+}
+
+/// Why a [`RingConfig`](crate::RingConfig) was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RingConfigError {
+  /// A ring without operations.
+  #[error("a ring needs at least one operation")]
+  NoOps,
+  /// A ring without sockets.
+  #[error("a ring needs at least one socket")]
+  NoSockets,
+  /// The receive buffers of a size class are not a power of two up to 32,768.
+  #[error("{0} receive buffers for each size class: not a power of two up to 32768")]
+  Rx(u32),
+  /// The submission queue is empty, or longer than 32,768.
+  #[error("a submission queue of {0}: not between 1 and 32768")]
+  Sq(u32),
+  /// More completions could wait at once than the kernel's largest queue holds.
+  #[error("{0}")]
+  Completions(TooManyCompletions),
+}
+
+/// The payload of [`RingConfigError::Completions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooManyCompletions {
+  needed: u64,
+  allowed: u32,
+}
+
+impl TooManyCompletions {
+  #[inline]
+  pub(crate) const fn new(needed: u64, allowed: u32) -> Self {
+    Self { needed, allowed }
+  }
+
+  /// How many completions could wait at once: one for each operation, and one
+  /// for each receive buffer of every size class.
+  #[inline]
+  pub const fn needed(&self) -> u64 {
+    self.needed
+  }
+
+  /// How many the kernel's largest queue holds.
+  #[inline]
+  pub const fn allowed(&self) -> u32 {
+    self.allowed
+  }
+}
+
+impl fmt::Display for TooManyCompletions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "{} completions could wait at once, and the kernel's queue holds {}",
+      self.needed, self.allowed
+    )
+  }
+}
+
+/// The payload of [`SetupError::Memory`]: an allocation that was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfMemory {
+  bytes: usize,
+}
+
+impl OutOfMemory {
+  #[inline]
+  pub(crate) const fn new(bytes: usize) -> Self {
+    Self { bytes }
+  }
+
+  /// The bytes asked of the allocator.
+  #[inline]
+  pub const fn bytes(&self) -> usize {
+    self.bytes
+  }
+}
+
+impl fmt::Display for OutOfMemory {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "the allocator refused {} bytes", self.bytes)
+  }
+}
+
+/// The payload of [`SetupError::Descriptors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorLimit {
+  needed: u32,
+  allowed: u64,
+}
+
+impl DescriptorLimit {
+  #[inline]
+  pub(crate) const fn new(needed: u32, allowed: u64) -> Self {
+    Self { needed, allowed }
+  }
+
+  /// How many sockets the ring has places for.
+  #[inline]
+  pub const fn needed(&self) -> u32 {
+    self.needed
+  }
+
+  /// How many descriptors the process may have open, sockets or not:
+  /// `RLIMIT_NOFILE`.
+  #[inline]
+  pub const fn allowed(&self) -> u64 {
+    self.allowed
+  }
+}
+
+impl fmt::Display for DescriptorLimit {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(
+      f,
+      "{} sockets, and RLIMIT_NOFILE allows this process {} descriptors in all",
+      self.needed, self.allowed
+    )
+  }
+}
+
+/// Why the ring did not take something on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SubmitError {
+  /// Every operation, or every socket, that the ring has room for is in use.
+  #[error("the ring is full")]
+  Full,
+  /// The handle names no open socket of this ring.
+  #[error("not an open socket of this ring")]
+  UnknownSocket,
+}
+
+/// A refusal that gives back what the ring did not take.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct Refused<T> {
+  error: SubmitError,
+  value: T,
+}
+
+impl<T> Refused<T> {
+  #[inline]
+  pub(crate) const fn new(error: SubmitError, value: T) -> Self {
+    Self { error, value }
+  }
+
+  /// Why the ring refused.
+  #[inline]
+  pub const fn error(&self) -> SubmitError {
+    self.error
+  }
+
+  /// What the ring was given.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    self.value
+  }
+}
+
+/// The handle names no open socket of this ring: it was closed, or belongs to
+/// another ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not an open socket of this ring")]
+pub struct UnknownSocket;
+
+/// Why a turn failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TurnError {
+  /// The kernel had no memory left, and has lost a completion. From now on
+  /// nobody knows which operations are in flight. The ring does nothing more,
+  /// and every later turn says the same. Dropping it leaks what the kernel may
+  /// still use.
+  #[error("the kernel has lost a completion")]
+  Lost,
+  /// The kernel refused the call. Nothing is lost: the next turn asks again.
+  #[error("the kernel refused to go on: {0}")]
+  Refused(Errno),
 }
 
 #[cfg(test)]
