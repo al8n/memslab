@@ -1,7 +1,9 @@
+use memslab::{ClassSpec, PoolConfig};
+
 use super::*;
 
 fn resolved(config: RingConfig, classes: usize) -> ResolvedRing {
-  config.resolve(classes).unwrap()
+  config.resolve_for(classes).unwrap()
 }
 
 #[test]
@@ -27,13 +29,13 @@ fn the_largest_ring_fits_exactly() {
   assert_eq!(resolved(config, 1).completions(), 65_536);
   let too_many = TooManyCompletions::new(65_537, 65_536);
   assert_eq!(
-    RingConfig::new(ops + 1, 1).resolve(1),
+    RingConfig::new(ops + 1, 1).resolve_for(1),
     Err(RingConfigError::Completions(too_many))
   );
   assert_eq!((too_many.needed(), too_many.allowed()), (65_537, 65_536));
   let most = RingConfig::new(u32::MAX, 1).with_rx(32_768);
   assert!(matches!(
-    most.resolve(usize::MAX),
+    most.resolve_for(usize::MAX),
     Err(RingConfigError::Completions(_))
   ));
 }
@@ -54,13 +56,30 @@ fn a_number_out_of_range_is_named() {
   for (config, error) in [
     (RingConfig::new(0, 8), RingConfigError::NoOps),
     (RingConfig::new(8, 0), RingConfigError::NoSockets),
+    (
+      RingConfig::new(8, 131_073),
+      RingConfigError::TooManySockets(131_073),
+    ),
     (config.with_rx(0), RingConfigError::Rx(0)),
     (config.with_rx(48), RingConfigError::Rx(48)),
     (config.with_rx(65_536), RingConfigError::Rx(65_536)),
     (config.with_sq(0), RingConfigError::Sq(0)),
     (config.with_sq(32_769), RingConfigError::Sq(32_769)),
   ] {
-    assert_eq!(config.resolve(1), Err(error));
+    assert_eq!(config.resolve_for(1), Err(error));
+  }
+  assert_eq!(resolved(RingConfig::new(8, 131_072), 1).sockets(), 131_072);
+}
+
+/// Each size class of the pool lends buffers of its own.
+#[test]
+fn the_pool_says_how_many_groups_there_are() {
+  let classes = [ClassSpec::at_least(1, 2), ClassSpec::at_least(8192, 2)];
+  for count in [1, 2] {
+    let pool = PoolConfig::new().with_classes(&classes[..count]);
+    let pool = LocalSlabPool::new(pool).unwrap();
+    let config = RingConfig::new(8, 8);
+    assert_eq!(config.resolve(&pool), config.resolve_for(count));
   }
 }
 
@@ -73,8 +92,10 @@ fn the_getters_give_back_what_was_set() {
 
 #[test]
 fn the_footprint_is_that_of_the_tables_and_the_queues() {
-  let ring = resolved(RingConfig::new(1000, 500), 1);
-  let tables = 1000 * size_of::<Op>() + 500 * size_of::<Place<OwnedFd>>();
+  let ring = resolved(RingConfig::new(1000, 500).with_rx(64), 2);
+  assert_eq!(ring.rx(), 64);
+  let tables = 1000 * (size_of::<Op>() + 32) + 500 * size_of::<Place<OwnedFd>>();
   let queues = 64 * ring.submissions() as usize + 16 * ring.completions() as usize;
-  assert_eq!(ring.footprint(), tables + queues);
+  let buffers = 2 * 64 * Groups::PLACE;
+  assert_eq!(ring.footprint(), tables + queues + buffers);
 }

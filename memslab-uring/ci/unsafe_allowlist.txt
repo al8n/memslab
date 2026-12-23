@@ -7,6 +7,16 @@
 # has written into a lease.
 driver
 
+# The fields that the kernel writes the addresses of accepted peers to.
+addresses
+
+# The memory in which buffers are lent to the kernel: raw pointers and an atomic.
+buffers
+
+# The receive buffers that the kernel has: it lends them, and commits what a
+# completion says was written.
+groups
+
 # The setup: the pointers into the shared memory, from offsets that were tested,
 # and the registrations.
 instance
