@@ -555,6 +555,25 @@ fn a_full_count_stays_full() {
   give(&arenas, slot);
 }
 
+/// A share that nobody has counted is none. It gives neither another one nor the
+/// slot.
+#[test]
+fn a_share_beyond_the_count_is_none() {
+  let arenas = two_slots();
+  let Ok(first) = arenas.share(take(&arenas), c0()) else {
+    panic!("a slot of this pool");
+  };
+  let second = arenas.share_again(&first).unwrap();
+  arenas.counts[0][0].set(0);
+  assert!(arenas.share_again(&first).is_none());
+  assert!(arenas.unshare(second).is_none());
+  assert_eq!(counts(&arenas), [0, 0]);
+  // By hand, so that the arena is freed when it drops.
+  arenas.counts[0][0].set(1);
+  let (slot, _) = arenas.unshare(first).unwrap();
+  give(&arenas, slot);
+}
+
 /// A slot is found by its address, so a count of another pool is never touched.
 #[test]
 fn a_share_of_another_pool_is_none_of_this_one() {
