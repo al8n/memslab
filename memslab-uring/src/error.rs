@@ -120,10 +120,6 @@ pub enum Step {
   Probe,
   /// Limiting the kernel's worker threads.
   LimitWorkers,
-  /// Reading which processors this thread may use.
-  ReadAffinity,
-  /// Keeping the kernel's worker threads on those processors.
-  PinWorkers,
   /// Creating the counter that lets another thread wake the ring.
   Waker,
 }
@@ -135,8 +131,6 @@ impl fmt::Display for Step {
       Self::Map => "to map the ring's queues",
       Self::Probe => "to list the ring's operations",
       Self::LimitWorkers => "to limit the ring's worker threads",
-      Self::ReadAffinity => "to say which processors this thread may use",
-      Self::PinWorkers => "to pin the ring's worker threads",
       Self::Waker => "to create the ring's waker",
     })
   }

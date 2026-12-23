@@ -266,7 +266,10 @@ impl<K: Kernel> Instance<K> {
   ///
   /// No operation of the ring needs one. If one is started all the same, there
   /// is at most one of each of the two kinds, and it stays on the processors
-  /// that this thread may use. Otherwise it could run on another ring's.
+  /// that this thread may use. Otherwise it could run on another ring's. That
+  /// would only cost time, so a ring does without the pin where the system
+  /// refuses it. Linux does so on a machine that can have more than 1,024
+  /// processors: the set that it is asked to fill has no place for them.
   fn hold_workers(&self) -> Result<(), SetupError> {
     let mut limits = [1_u32; 2];
     // SAFETY: the call reads and writes these two numbers, and keeps nothing.
@@ -280,20 +283,17 @@ impl<K: Kernel> Instance<K> {
     }
     .map_err(|errno| SetupError::System(SystemRefused::new(Step::LimitWorkers, errno)))?;
 
-    let mut mask = self
-      .kernel
-      .affinity()
-      .map_err(|errno| SetupError::System(SystemRefused::new(Step::ReadAffinity, errno)))?;
-    // SAFETY: the call reads as many bytes as the mask has, and keeps nothing.
-    unsafe {
-      self.kernel.register(
-        &self.ring,
-        IoringRegisterOp::RegisterIowqAff,
-        ptr::from_mut(&mut mask).cast::<c_void>(),
-        size_of::<CpuSet>() as u32,
-      )
+    if let Ok(mut mask) = self.kernel.affinity() {
+      // SAFETY: the call reads as many bytes as the mask has, and keeps nothing.
+      let _ = unsafe {
+        self.kernel.register(
+          &self.ring,
+          IoringRegisterOp::RegisterIowqAff,
+          ptr::from_mut(&mut mask).cast::<c_void>(),
+          size_of::<CpuSet>() as u32,
+        )
+      };
     }
-    .map_err(|errno| SetupError::System(SystemRefused::new(Step::PinWorkers, errno)))?;
     Ok(())
   }
 }
