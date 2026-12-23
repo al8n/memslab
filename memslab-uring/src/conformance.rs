@@ -15,23 +15,31 @@
 //! So a trace holds the completions that one look at the queue found sorted by
 //! their numbers.
 
-use core::{fmt::Write as _, time::Duration};
-use std::{collections::BTreeMap, io::Write as _, sync::Arc, thread::JoinHandle};
+use core::{cell::UnsafeCell, fmt::Write as _, net::SocketAddr, ops::Range, time::Duration};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  io::Write as _,
+  sync::Arc,
+  thread::JoinHandle,
+};
 
-use memslab::{LocalSlabPool, PoolConfig};
+use memslab::{ClassSpec, LocalSlabPool, PoolConfig, SlabLease};
 use rustix::{
   event::PollFlags,
   io::Errno,
   io_uring::{
-    IoringCqeFlags, IoringEnterFlags, IoringRecvFlags, IoringSqFlags, io_uring_sqe, ioprio_union,
-    off_or_addr2_union,
+    IoringCqeFlags, IoringEnterFlags, IoringRecvFlags, IoringSqFlags, io_uring_buf_reg,
+    io_uring_sqe, ioprio_union, off_or_addr2_union,
   },
 };
 
 use crate::{
+  addresses::Addresses,
+  buffers::BufferRing,
   config::RingConfig,
   driver::{Driver, Happened},
   entry,
+  error::SetupError,
   instance::{Instance, Sizes},
   kernel::{
     Kernel,
@@ -57,14 +65,30 @@ trait World: Kernel {
   /// Takes what a counter holds, or nothing at zero.
   fn empty(&self, counter: &Self::Fd) -> Option<u64>;
 
-  /// Both ends of a new stream.
-  fn stream(&self) -> (Self::Fd, Self::Fd);
+  /// A new pair of Unix sockets.
+  fn pair(&self) -> (Self::Fd, Self::Fd);
+  /// Both ends of a new TCP connection, on this machine's own network.
+  fn connection(&self) -> (Self::Fd, Self::Fd);
   fn send(&self, end: &Self::Fd, bytes: &[u8]);
+  /// Closes one end of a TCP connection, and resets it for the other.
+  fn reset(&self, end: Self::Fd);
+  /// Waits until `end` is ready for `events`, as `poll(2)` does. It reads nothing.
+  /// Whatever was sent before that is there then.
+  fn wait_until(&self, end: &Self::Fd, events: PollFlags);
   /// Whether the other end is gone, and nothing is left to read. Waits for it
   /// for a while if it is not.
   fn ends(&self, end: &Self::Fd) -> bool;
   /// Whether the other end is still there now.
   fn goes_on(&self, end: &Self::Fd) -> bool;
+
+  /// A new listener for TCP, on this machine's own network.
+  fn listener(&self) -> Self::Fd;
+  /// A connection to that listener, which waits to be accepted: the peer's end,
+  /// and its address.
+  fn connect(&self, listener: &Self::Fd) -> (Self::Fd, SocketAddr);
+  /// A listener for Unix sockets, and a connection that waits there. Its peer has
+  /// an address of 103 bytes.
+  fn unix_connection(&self) -> (Self::Fd, Self::Fd);
 }
 
 /// The thread that a [`World::signal_soon`] needs, joined when this is dropped.
@@ -100,12 +124,24 @@ impl World for Sim {
     Sim::empty(self, counter)
   }
 
-  fn stream(&self) -> (SimFd, SimFd) {
-    Sim::stream(self)
+  fn pair(&self) -> (SimFd, SimFd) {
+    Sim::pair(self)
+  }
+
+  fn connection(&self) -> (SimFd, SimFd) {
+    Sim::connection(self)
   }
 
   fn send(&self, end: &SimFd, bytes: &[u8]) {
     Sim::send(self, end, bytes);
+  }
+
+  fn reset(&self, end: SimFd) {
+    Sim::reset(self, end);
+  }
+
+  fn wait_until(&self, _end: &SimFd, _events: PollFlags) {
+    // Everything arrives at once here.
   }
 
   fn ends(&self, end: &SimFd) -> bool {
@@ -115,19 +151,49 @@ impl World for Sim {
   fn goes_on(&self, end: &SimFd) -> bool {
     !self.at_end(end)
   }
+
+  fn listener(&self) -> SimFd {
+    Sim::listener(self, true)
+  }
+
+  fn connect(&self, listener: &SimFd) -> (SimFd, SocketAddr) {
+    // Port 7 of 127.0.0.1, in the form of a `sockaddr`.
+    let family = 2_u16.to_ne_bytes();
+    let mut bytes = [&family[..], &[0, 7, 127, 0, 0, 1]].concat();
+    bytes.resize(16, 0);
+    let address = "127.0.0.1:7".parse().unwrap();
+    (Sim::connect(self, listener, &bytes), address)
+  }
+
+  fn unix_connection(&self) -> (SimFd, SimFd) {
+    let listener = Sim::listener(self, false);
+    let mut bytes = vec![b'x'; 103];
+    bytes[..2].copy_from_slice(&1_u16.to_ne_bytes());
+    let peer = Sim::connect(self, &listener, &bytes);
+    (listener, peer)
+  }
 }
 
 mod real {
   use std::{
+    net::{SocketAddr, TcpListener, TcpStream},
     os::fd::OwnedFd,
-    sync::Arc,
+    process,
+    sync::{
+      Arc,
+      atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
   };
 
   use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, read, write},
-    net::{AddressFamily, SocketFlags, SocketType, socketpair},
+    net::{
+      AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with,
+      socketpair, sockopt::set_socket_linger,
+    },
     system::uname,
   };
 
@@ -172,13 +238,30 @@ mod real {
       }
     }
 
-    fn stream(&self) -> (OwnedFd, OwnedFd) {
+    fn pair(&self) -> (OwnedFd, OwnedFd) {
       let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
       socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap()
     }
 
+    fn connection(&self) -> (OwnedFd, OwnedFd) {
+      let listener = self.listener();
+      let (far, _) = self.connect(&listener);
+      let (near, _) = TcpListener::from(listener).accept().unwrap();
+      (near.into(), far)
+    }
+
     fn send(&self, end: &OwnedFd, bytes: &[u8]) {
       assert_eq!(write(end, bytes), Ok(bytes.len()));
+    }
+
+    fn reset(&self, end: OwnedFd) {
+      set_socket_linger(&end, Some(Duration::ZERO)).unwrap();
+    }
+
+    fn wait_until(&self, end: &OwnedFd, events: PollFlags) {
+      let mut ends = [PollFd::new(end, events)];
+      let patience = Timespec::try_from(PATIENCE).unwrap();
+      assert_eq!(poll(&mut ends, Some(&patience)), Ok(1), "nothing comes");
     }
 
     fn ends(&self, end: &OwnedFd) -> bool {
@@ -199,6 +282,55 @@ mod real {
         other => panic!("not what an empty stream answers: {other:?}"),
       }
     }
+
+    fn listener(&self) -> OwnedFd {
+      TcpListener::bind("127.0.0.1:0").unwrap().into()
+    }
+
+    fn connect(&self, listener: &OwnedFd) -> (OwnedFd, SocketAddr) {
+      let listener = TcpListener::from(listener.try_clone().unwrap());
+      let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+      peer.set_nonblocking(true).unwrap();
+      let address = peer.local_addr().unwrap();
+      (peer.into(), address)
+    }
+
+    fn unix_connection(&self) -> (OwnedFd, OwnedFd) {
+      let socket = || {
+        let flags = SocketFlags::CLOEXEC;
+        socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap()
+      };
+      // Names that no file has, and no other test: 100 bytes behind the family
+      // and the zero that stands in front of such a name.
+      static NEXT: AtomicU32 = AtomicU32::new(0);
+      let name = || {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("memslab-uring {} {next} ", process::id());
+        SocketAddrUnix::new_abstract_name(format!("{name:-<100}").as_bytes()).unwrap()
+      };
+      let (listener, address) = (socket(), name());
+      bind(&listener, &address).unwrap();
+      listen(&listener, 1).unwrap();
+      let peer = socket();
+      bind(&peer, &name()).unwrap();
+      connect(&peer, &address).unwrap();
+      (listener, peer)
+    }
+  }
+}
+
+/// A few buffers of 8 bytes, which a script lends by itself.
+struct Shelf {
+  ring: BufferRing,
+  buffers: Vec<UnsafeCell<[u8; 8]>>,
+}
+
+impl Shelf {
+  /// The first `len` bytes of a buffer that the kernel has filled.
+  fn bytes(&self, number: u16, len: u32) -> String {
+    // SAFETY: the kernel is done with the buffer. It was initialized.
+    let bytes = unsafe { self.buffers[usize::from(number)].get().read() };
+    String::from_utf8_lossy(&bytes[..len as usize]).into_owned()
   }
 }
 
@@ -207,6 +339,10 @@ struct Rig<W: World> {
   world: W,
   /// `None` once the script has ended it.
   ring: Option<Instance<W>>,
+  /// What the kernel may write to. It goes after the instance, and every script
+  /// ends whatever writes there before that.
+  shelf: Option<Shelf>,
+  fields: Addresses,
   trace: Vec<String>,
 }
 
@@ -275,16 +411,33 @@ impl<W: World> Rig<W> {
       completions.push(completion);
     }
     self.ring().completions().publish();
-    completions.sort_by_key(|completion| (completion.user_data(), completion.result()));
+    // The buffers of one receive come in the order of its bytes.
+    completions.sort_by_key(|completion| {
+      let result = completion.buffer().is_none().then(|| completion.result());
+      (completion.user_data(), result)
+    });
     let mut line = String::from("completions:");
     for completion in &completions {
-      let result = match completion.outcome() {
-        Ok(result) => format!("{result:#x}"),
-        Err(errno) => name(errno),
+      let result = match (completion.outcome(), completion.buffer()) {
+        (Ok(result), None) => format!("{result:#x}"),
+        (Ok(len), Some(number)) => {
+          let bytes = self.shelf.as_ref().unwrap().bytes(number, len);
+          format!("{bytes:?} in {number}")
+        }
+        (Err(errno), None) => name(errno),
+        (Err(errno), Some(number)) => format!("{} with {number}", name(errno)),
       };
-      let _ = write!(line, " {}={result}", completion.user_data());
-      // Some kernels say whether the socket holds more, and some do not.
-      let flags = completion.flags().difference(IoringCqeFlags::SOCK_NONEMPTY);
+      let more = if completion.is_last() {
+        ""
+      } else {
+        " and more"
+      };
+      let _ = write!(line, " {}={result}{more}", completion.user_data());
+      // Some kernels say whether the socket holds more, and some do not. The
+      // upper half is the number of the buffer.
+      let flags = IoringCqeFlags::from_bits_retain(completion.flags().bits() & 0xFFFF);
+      let known = IoringCqeFlags::SOCK_NONEMPTY | IoringCqeFlags::BUFFER | IoringCqeFlags::MORE;
+      let flags = flags.difference(known);
       assert!(
         flags.is_empty(),
         "a flag that nothing here asked for: {flags:?}"
@@ -292,6 +445,70 @@ impl<W: World> Rig<W> {
     }
     self.note(line);
     assert_eq!(self.ring().completions().lost(), 0, "a completion is lost");
+  }
+
+  /// Registers the group 0, with room for `places` buffers. None is lent.
+  fn shelve(&mut self, places: u16) {
+    let places = places.into();
+    let shelf = Shelf {
+      ring: BufferRing::new(places, self.world.page_size()).unwrap(),
+      buffers: (0..places).map(|_| UnsafeCell::new([0; 8])).collect(),
+    };
+    let registration = shelf.ring.registration(0);
+    self.shelf = Some(shelf);
+    self.register(registration);
+  }
+
+  fn register(&mut self, buffers: io_uring_buf_reg) {
+    // SAFETY: the shelf is there until the instance has gone. Where the memory is
+    // not a shelf's, the kernel refuses it.
+    let answer = unsafe { self.ring().register_buffers(buffers) };
+    self.note(match answer {
+      Ok(()) => "register: done".to_owned(),
+      Err(SetupError::System(refused)) => {
+        let errno = Errno::from_raw_os_error(refused.error().raw_os_error());
+        format!("register: {}", name(errno))
+      }
+      Err(other) => format!("register: {other}"),
+    });
+  }
+
+  /// Lends the kernel some buffers of the shelf.
+  fn lend(&mut self, numbers: Range<u16>) {
+    let shelf = self.shelf.as_mut().unwrap();
+    for number in numbers {
+      let at = shelf.buffers[usize::from(number)].get();
+      // SAFETY: nobody reads the buffer before a completion has named it. Every
+      // script lends no more than there is room for, and no number twice at a
+      // time.
+      unsafe { shelf.ring.lend(at.cast(), 8, number) };
+    }
+  }
+
+  /// Accepts a connection from `listener`. Its address goes to the field `field`.
+  fn accept(&mut self, listener: &W::Fd, field: u32, user_data: u64) {
+    let fd = self.world.number(listener);
+    // SAFETY: no script uses a field again before its accept is over.
+    let (address, len) = unsafe { self.fields.ready(field) }.unwrap();
+    self.push(entry::accept(fd, address, len, user_data));
+  }
+
+  /// Reads every completion that is there, each of an accept that has brought a
+  /// connection, and returns this side's ends. `field` says which field belongs
+  /// to a number. Which accept gets which connection, the kernel chooses.
+  fn accepted(&mut self, field: fn(u64) -> u32) -> Vec<(W::Fd, Option<SocketAddr>)> {
+    let mut connections = Vec::new();
+    while let Some(completion) = self.ring().completions().pop() {
+      let number = completion.outcome().unwrap().try_into().unwrap();
+      // SAFETY: the accept has just brought this descriptor.
+      let fd = unsafe { self.world.own(number) };
+      // SAFETY: that was the only completion of the accept that has this field.
+      let from = unsafe { self.fields.read(field(completion.user_data())) };
+      connections.push((fd, from));
+    }
+    self.ring().completions().publish();
+    self.note(format!("accepted: {}", connections.len()));
+    connections
   }
 
   /// Reads every completion that is there. Only how many there are is noted,
@@ -314,6 +531,11 @@ fn name(errno: Errno) -> String {
     (Errno::NOENT, "NOENT"),
     (Errno::CANCELED, "CANCELED"),
     (Errno::TIME, "TIME"),
+    (Errno::NOBUFS, "NOBUFS"),
+    (Errno::NOTSOCK, "NOTSOCK"),
+    (Errno::EXIST, "EXIST"),
+    (Errno::FAULT, "FAULT"),
+    (Errno::CONNRESET, "CONNRESET"),
   ];
   match names.iter().find(|(known, _)| *known == errno) {
     Some((_, name)) => (*name).to_owned(),
@@ -327,6 +549,8 @@ fn run<W: World>(world: W, sizes: Sizes, script: fn(&mut Rig<W>)) -> Vec<String>
   let mut rig = Rig {
     world,
     ring: Some(ring),
+    shelf: None,
+    fields: Addresses::new(4).unwrap(),
     trace: Vec::new(),
   };
   script(&mut rig);
@@ -377,7 +601,7 @@ macro_rules! scripts {
 
 /// Reads into `into`, once. With `wait_first` it waits for the socket before
 /// the first try, too.
-fn receive(fd: i32, into: &mut Box<[u8; 8]>, wait_first: bool, user_data: u64) -> io_uring_sqe {
+fn read(fd: i32, into: &mut Box<[u8; 8]>, wait_first: bool, user_data: u64) -> io_uring_sqe {
   let flags = if wait_first {
     IoringRecvFlags::POLL_FIRST
   } else {
@@ -385,7 +609,7 @@ fn receive(fd: i32, into: &mut Box<[u8; 8]>, wait_first: bool, user_data: u64) -
   };
   io_uring_sqe {
     ioprio: ioprio_union { recv_flags: flags },
-    ..entry::receive(fd, into.as_mut_ptr(), 8, user_data)
+    ..entry::read(fd, into.as_mut_ptr(), 8, user_data)
   }
 }
 
@@ -529,12 +753,12 @@ scripts! {
   /// then no cancel finds them. One gets the byte. The other waits for the next
   /// one, though it was cancelled.
   fn cancel_misses_what_is_tried_again(rig, SIZES) {
-    let (near, far) = rig.world.stream();
+    let (near, far) = rig.world.pair();
     let fd = rig.world.number(&near);
     rig.world.send(&far, b"x");
     let mut bytes = [(); 2].map(|()| Box::new([0_u8; 8]));
-    rig.push(receive(fd, &mut bytes[0], true, 1));
-    rig.push(receive(fd, &mut bytes[1], true, 1));
+    rig.push(read(fd, &mut bytes[0], true, 1));
+    rig.push(read(fd, &mut bytes[1], true, 1));
     rig.push(entry::cancel(1, 2));
     rig.turn();
     rig.reap();
@@ -664,7 +888,7 @@ scripts! {
   /// A descriptor that is closed does not end the operation that waits for its
   /// file, and the file stays open until the operation has ended.
   fn close_under_a_poll(rig, SIZES) {
-    let (near, far) = rig.world.stream();
+    let (near, far) = rig.world.pair();
     let fd = rig.world.number(&near);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.turn();
@@ -687,7 +911,7 @@ scripts! {
     let idle_fd = rig.world.number(&idle);
     rig.push(entry::poll(idle_fd, PollFlags::IN, 1));
     rig.turn();
-    let (near, far) = rig.world.stream();
+    let (near, far) = rig.world.pair();
     let fd = rig.world.number(&near);
     rig.push(entry::poll(fd, PollFlags::IN, 2));
     rig.turn();
@@ -696,7 +920,7 @@ scripts! {
     rig.turn();
     rig.reap();
     let mut byte = Box::new([0_u8; 8]);
-    rig.push(receive(fd, &mut byte, false, 3));
+    rig.push(read(fd, &mut byte, false, 3));
     rig.enter(1, None);
     rig.reap();
     rig.note(format!("got: {byte:?}"));
@@ -707,7 +931,7 @@ scripts! {
 
   /// A peer that goes away wakes a poll, and a read then finds the end.
   fn a_peer_that_goes_away(rig, SIZES) {
-    let (near, far) = rig.world.stream();
+    let (near, far) = rig.world.pair();
     let fd = rig.world.number(&near);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.turn();
@@ -716,7 +940,7 @@ scripts! {
     rig.turn();
     rig.reap();
     let mut bytes = Box::new([0_u8; 8]);
-    rig.push(receive(fd, &mut bytes, false, 2));
+    rig.push(read(fd, &mut bytes, false, 2));
     rig.enter(1, None);
     rig.reap();
   }
@@ -724,7 +948,7 @@ scripts! {
   /// When the ring goes, the operations in flight go, and the files that they
   /// held.
   fn the_ring_goes_first(rig, SIZES) {
-    let (near, far) = rig.world.stream();
+    let (near, far) = rig.world.pair();
     let fd = rig.world.number(&near);
     rig.push(entry::poll(fd, PollFlags::IN, 1));
     rig.turn();
@@ -735,6 +959,328 @@ scripts! {
     let ends = rig.world.ends(&far);
     rig.note(format!("the far end sees the end: {ends}"));
   }
+
+  /// A receive takes the buffers in the order in which they were lent, has a
+  /// completion for each, and goes on until the stream ends.
+  fn receive(rig, SIZES) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.shelve(8);
+    for numbers in [3..5, 0..3, 5..8] {
+      rig.lend(numbers);
+    }
+    rig.push(entry::receive(fd, 0, true, 1));
+    rig.turn();
+    rig.reap();
+    rig.world.send(&far, b"abc");
+    rig.flags();
+    rig.turn();
+    rig.reap();
+    rig.world.send(&far, b"twenty bytes in three");
+    rig.turn();
+    rig.reap();
+    rig.world.send(&far, b"end");
+    drop(far);
+    rig.turn();
+    rig.reap();
+    // It is over. Another one finds the same end.
+    rig.push(entry::receive(fd, 0, true, 2));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// Without a buffer a receive waits for its socket all the same. It ends when
+  /// there is something to receive, and nothing is lost.
+  fn receive_without_a_buffer(rig, SIZES) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.shelve(4);
+    rig.push(entry::receive(fd, 0, true, 1));
+    rig.turn();
+    rig.reap();
+    rig.world.send(&far, b"abc");
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, true, 2));
+    rig.turn();
+    rig.reap();
+    // It takes the only one. Whether it goes on then depends on the kernel.
+    rig.lend(0..1);
+    rig.push(entry::receive(fd, 0, true, 3));
+    rig.turn();
+    rig.reap();
+    rig.lend(1..4);
+    rig.push(entry::cancel(3, 4));
+    rig.turn();
+    rig.reap();
+    // A group that nobody has registered has no buffer either.
+    rig.world.send(&far, b"def");
+    rig.push(entry::receive(fd, 1, true, 5));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// The other end sends something and goes, before the receive comes or after
+  /// that. TCP says that there is more behind the last bytes, unless the end is a
+  /// reset. A Unix socket never does, from the release on in which it says when it
+  /// is empty. A receive that has come later then waits for ever. Another one finds
+  /// the end.
+  fn receive_behind_the_end(rig, SIZES) {
+    rig.shelve(8);
+    rig.lend(0..8);
+    let ends = [("a pair", false, false), ("TCP", true, false), ("a reset", true, true)];
+    let ends = ends.iter().flat_map(|end| [(end, true), (end, false)]);
+    for (number, (&(what, tcp, reset), comes_first)) in (0..).step_by(3).zip(ends) {
+      rig.note(format!("{what}, and the receive comes first: {comes_first}"));
+      let (near, far) = if tcp { rig.world.connection() } else { rig.world.pair() };
+      let fd = rig.world.number(&near);
+      if comes_first {
+        rig.push(entry::receive(fd, 0, true, number));
+        rig.turn();
+      }
+      rig.world.send(&far, b"abc");
+      if reset {
+        rig.world.reset(far);
+      } else {
+        drop(far);
+      }
+      rig.world.wait_until(&near, PollFlags::RDHUP);
+      if !comes_first {
+        rig.push(entry::receive(fd, 0, true, number));
+      }
+      rig.turn();
+      rig.reap();
+      rig.push(entry::receive(fd, 0, true, number + 1));
+      rig.turn();
+      rig.reap();
+      rig.push(entry::cancel(number, number + 2));
+      rig.turn();
+      rig.reap();
+    }
+  }
+
+  /// A receive that does not go on takes one buffer, and is over. So the one behind
+  /// the last bytes always finds the end.
+  fn receive_once(rig, SIZES) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.shelve(8);
+    rig.push(entry::receive(fd, 0, false, 1));
+    rig.turn();
+    rig.reap();
+    // It has waited for this without a buffer.
+    rig.world.send(&far, b"twenty bytes in three");
+    rig.turn();
+    rig.reap();
+    rig.lend(0..8);
+    for number in 2..=4 {
+      rig.push(entry::receive(fd, 0, false, number));
+      rig.turn();
+      rig.reap();
+    }
+    rig.push(entry::receive(fd, 0, false, 5));
+    rig.turn();
+    rig.push(entry::cancel(5, 6));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, false, 7));
+    rig.turn();
+    rig.world.send(&far, b"end");
+    drop(far);
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, false, 8));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// A TCP socket says when it is empty. Linux 6.1 asks for the next buffer all the
+  /// same, and ends for want of one.
+  fn receive_the_last_buffer(rig, SIZES) {
+    let (near, far) = rig.world.connection();
+    let fd = rig.world.number(&near);
+    rig.shelve(2);
+    rig.lend(0..1);
+    rig.push(entry::receive(fd, 0, true, 2));
+    rig.turn();
+    rig.reap();
+    rig.world.send(&far, b"abc");
+    rig.enter(1, None);
+    rig.reap();
+    rig.push(entry::cancel(2, 3));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// A cancel ends a receive, also one whose socket has something by then. What it
+  /// has stays there for the next one.
+  fn cancel_of_a_receive(rig, SIZES) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.shelve(4);
+    rig.lend(0..4);
+    rig.push(entry::receive(fd, 0, true, 1));
+    rig.turn();
+    rig.push(entry::cancel(1, 2));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, true, 3));
+    rig.turn();
+    rig.world.send(&far, b"abc");
+    rig.push(entry::cancel(3, 4));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, true, 5));
+    // This one is found although it works already.
+    rig.push(entry::cancel(5, 6));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, true, 7));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::cancel(7, 8));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// When the queue is full, a receive ends with the bytes for which there is no
+  /// room to say that there is more. Linux 6.6 keeps some instead.
+  fn receive_into_a_full_queue(rig, Sizes { submissions: 4, completions: 4 }) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.shelve(8);
+    rig.lend(0..8);
+    rig.push(entry::receive(fd, 0, true, 1));
+    rig.turn();
+    rig.world.send(&far, b"one-----two-----three---four----five----six-----");
+    rig.turn();
+    rig.reap();
+    rig.flags();
+    rig.turn();
+    rig.reap();
+    rig.push(entry::receive(fd, 0, true, 2));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::cancel_all(3));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// What the kernel wants of a group.
+  fn refused_groups(rig, SIZES) {
+    rig.shelve(4);
+    let good = rig.shelf.as_ref().unwrap().ring.registration(0);
+    // There is one already.
+    rig.register(good);
+    for entries in [0, 3, 65_536] {
+      let mut bad = good;
+      (bad.bgid, bad.ring_entries) = (1, entries);
+      rig.register(bad);
+    }
+    for at in [0, 8] {
+      let mut bad = good;
+      bad.bgid = 1;
+      bad.ring_addr.ptr = if at == 0 {
+        core::ptr::null_mut()
+      } else {
+        bad.ring_addr.ptr.wrapping_byte_add(at)
+      };
+      rig.register(bad);
+    }
+  }
+
+  /// An accept brings one connection, and the address of its peer.
+  fn accept(rig, SIZES) {
+    let listener = rig.world.listener();
+    for number in 1..=2 {
+      rig.accept(&listener, number, number.into());
+    }
+    rig.turn();
+    rig.reap();
+    let mut ends = Vec::new();
+    for _ in 0..2 {
+      let (far, address) = rig.world.connect(&listener);
+      rig.enter(1, None);
+      let mut accepted = rig.accepted(|number| number as u32);
+      let (near, from) = accepted.pop().unwrap();
+      rig.note(format!("the peer's address: {}", from == Some(address)));
+      rig.world.send(&far, b"abc");
+      let mut bytes = Box::new([0; 8]);
+      let fd = rig.world.number(&near);
+      rig.push(read(fd, &mut bytes, false, 9));
+      rig.enter(1, None);
+      rig.reap();
+      rig.note(format!("got: {bytes:?}"));
+      ends.push(near);
+    }
+    // There is one before the accept.
+    let (_far, _) = rig.world.connect(&listener);
+    rig.accept(&listener, 3, 3);
+    rig.enter(1, None);
+    rig.accepted(|_| 3);
+  }
+
+  /// An accept that waits can be cancelled, and one of something that listens to
+  /// nobody fails.
+  fn accept_nobody(rig, SIZES) {
+    let listener = rig.world.listener();
+    rig.accept(&listener, 0, 1);
+    rig.turn();
+    rig.push(entry::cancel(1, 2));
+    rig.turn();
+    rig.reap();
+    let counter = rig.world.new_counter();
+    rig.accept(&counter, 1, 3);
+    let (near, _far) = rig.world.pair();
+    rig.accept(&near, 2, 4);
+    rig.turn();
+    rig.reap();
+  }
+
+  /// The kernel gives the whole length of an address, and writes no more of it than
+  /// there is room for.
+  fn accept_a_long_address(rig, SIZES) {
+    let (listener, _peer) = rig.world.unix_connection();
+    // SAFETY: no accept has a field yet.
+    let field = |field| unsafe { rig.fields.ready(field) }.unwrap();
+    let ((address, len), (_, next)) = (field(1), field(2));
+    rig.accept(&listener, 1, 1);
+    rig.enter(1, None);
+    let (_, from) = rig.accepted(|_| 1).pop().unwrap();
+    // SAFETY: the accept is over. The field was initialized.
+    let family = unsafe { address.cast::<u16>().read() };
+    // SAFETY: as above.
+    let len = unsafe { len.read() };
+    // SAFETY: no accept has had this field.
+    let next = unsafe { next.read() };
+    rig.note(format!("from {from:?}: family {family}, {len} bytes, and behind them {next}"));
+  }
+
+  /// A connection that is closed while an accept waits is closed for its peer too.
+  fn close_beside_an_accept(rig, SIZES) {
+    let listener = rig.world.listener();
+    let (far, _) = rig.world.connect(&listener);
+    rig.accept(&listener, 0, 1);
+    rig.enter(1, None);
+    let (near, _) = rig.accepted(|_| 0).pop().unwrap();
+    rig.accept(&listener, 1, 2);
+    rig.turn();
+    let fd = rig.world.number(&near);
+    rig.shelve(2);
+    rig.lend(0..2);
+    rig.push(entry::receive(fd, 0, true, 3));
+    rig.turn();
+    rig.push(entry::cancel(3, 4));
+    rig.turn();
+    rig.reap();
+    let goes_on = rig.world.goes_on(&far);
+    drop(near);
+    let ends = rig.world.ends(&far);
+    rig.note(format!("the far end goes on: {goes_on}, and then sees the end: {ends}"));
+    rig.push(entry::cancel(2, 5));
+    rig.turn();
+    rig.reap();
+  }
 }
 
 /// A whole ring under a script, and what the script has seen.
@@ -742,6 +1288,12 @@ struct Stage<W: World> {
   world: W,
   /// `None` once the script has ended it.
   ring: Option<Driver<W>>,
+  /// The pool that the ring receives into: three slots, of which it lends two.
+  pool: LocalSlabPool,
+  /// What it has received, until the script gives it back.
+  held: VecDeque<SlabLease>,
+  /// The connections that it has accepted.
+  accepted: Vec<Key>,
   trace: Vec<String>,
 }
 
@@ -754,13 +1306,49 @@ impl<W: World> Stage<W> {
     self.ring.as_mut().unwrap()
   }
 
-  /// A socket of the ring, and its other end.
+  /// A Unix socket of the ring, and its other end.
   fn adopt(&mut self) -> (Key, W::Fd) {
-    let (near, far) = self.world.stream();
+    let ends = self.world.pair();
+    self.adopt_one_of(ends)
+  }
+
+  /// The same, for one end of a TCP connection.
+  fn adopt_tcp(&mut self) -> (Key, W::Fd) {
+    let ends = self.world.connection();
+    self.adopt_one_of(ends)
+  }
+
+  fn adopt_one_of(&mut self, (near, far): (W::Fd, W::Fd)) -> (Key, W::Fd) {
     match self.ring().adopt(near) {
       Ok(socket) => (socket, far),
       Err(_) => panic!("the ring has no place left"),
     }
+  }
+
+  /// Waits until `socket` is ready for `events`, without the ring.
+  fn wait_until(&self, socket: Key, events: PollFlags) {
+    let ring = self.ring.as_ref().unwrap();
+    let fd = ring.descriptor(socket).unwrap();
+    self.world.wait_until(fd, events);
+  }
+
+  /// Receives from more connections than there are buffers for. Those that find
+  /// none wait in the ring, and go on when there is one again.
+  fn receive_in_line(&mut self, ends: Vec<(Key, W::Fd)>) {
+    for (token, (socket, _)) in (0..).zip(&ends) {
+      self.recv(*socket, token);
+    }
+    self.turn(Wait::now());
+    for (socket, far) in &ends {
+      self.world.send(far, b"x");
+      self.wait_until(*socket, PollFlags::IN);
+    }
+    for _ in 0..10 {
+      self.turn(Wait::up_to(BRIEFLY));
+      self.events();
+      self.give_back();
+    }
+    self.slots();
   }
 
   /// Waits until `socket` can be read, once or again and again.
@@ -770,10 +1358,37 @@ impl<W: World> Stage<W> {
     self.ring().start(work, Some(socket), token, None).unwrap()
   }
 
+  /// Receives from `socket`.
+  fn recv(&mut self, socket: Key, token: u64) -> Key {
+    self.ring().recv(socket, 0, token).unwrap()
+  }
+
+  /// Gives the ring back the oldest buffer that the script holds.
+  fn give_back(&mut self) {
+    if let Some(lease) = self.held.pop_front() {
+      self.ring().recycle(lease);
+    }
+  }
+
+  /// Connects to a listener that the ring has. Returns the peer's end.
+  fn connect(&mut self, listener: Key) -> W::Fd {
+    let ring = self.ring.as_ref().unwrap();
+    self.world.connect(ring.descriptor(listener).unwrap()).0
+  }
+
   fn turn(&mut self, wait: Wait) {
     let answer = self.ring().turn(wait);
-    let in_kernel = self.ring().in_kernel();
-    self.note(format!("turn: {answer:?}, {in_kernel} in the kernel"));
+    let (in_kernel, waiting) = (self.ring().in_kernel(), self.ring().waiting());
+    self.note(format!(
+      "turn: {answer:?}, {in_kernel} in the kernel, {waiting} wait"
+    ));
+  }
+
+  /// How many slots the pool has.
+  fn slots(&mut self) {
+    let (class, _) = self.pool.classes().next().unwrap();
+    let free = self.pool.stats(class).unwrap().free();
+    self.note(format!("free slots: {free}"));
   }
 
   /// Reads every event. Those of the operations are noted by their numbers,
@@ -793,6 +1408,22 @@ impl<W: World> Stage<W> {
           let data = lease.map(|lease| lease.data().to_vec());
           (token, format!("ends with {result}, {data:?}"))
         }
+        Happened::Received { token, lease } => {
+          let bytes = String::from_utf8_lossy(lease.data()).into_owned();
+          self.held.push_back(lease);
+          (token, format!("receives {bytes:?}"))
+        }
+        Happened::RecvEnded { token, why } => (token, format!("receives no more: {why:?}")),
+        Happened::Accepted { token, result } => match result {
+          Ok((socket, from)) => {
+            self.accepted.push(socket);
+            (
+              token,
+              format!("accepts, from an address: {}", from.is_some()),
+            )
+          }
+          Err(errno) => (token, format!("accepts nobody: {}", name(errno))),
+        },
         Happened::Closed { token } => {
           others.push(format!("closed {token}"));
           continue;
@@ -820,10 +1451,15 @@ impl<W: World> Stage<W> {
 
 /// Runs `script` over a ring for `ops` operations. Returns what it saw.
 fn stage<W: World>(world: W, ops: u32, script: fn(&mut Stage<W>)) -> Vec<String> {
-  let sizes = RingConfig::new(ops, 8).with_rx(1).resolve(0).unwrap();
+  let config = PoolConfig::new().with_classes(&[ClassSpec::at_least(1, 3)]);
+  let pool = LocalSlabPool::new(config).unwrap();
+  let sizes = RingConfig::new(ops, 8).with_rx(2).resolve(&pool).unwrap();
   let mut stage = Stage {
-    ring: Some(Driver::new(world.clone(), &sizes).unwrap()),
+    ring: Some(Driver::new(world.clone(), &sizes, &pool).unwrap()),
     world,
+    pool,
+    held: VecDeque::new(),
+    accepted: Vec::new(),
     trace: Vec::new(),
   };
   script(&mut stage);
@@ -942,6 +1578,146 @@ ring_scripts! {
     stage.events();
   }
 
+  /// Everything arrives in its order, in buffers that go round, and then the end.
+  fn ring_receive(stage, 8) {
+    let ends = [stage.adopt(), stage.adopt_tcp()];
+    for (token, (socket, far)) in (1..).zip(ends) {
+      stage.recv(socket, token);
+      stage.turn(Wait::now());
+      stage.events();
+      for piece in ["one", "two", "three", "four", "five"] {
+        stage.world.send(&far, piece.as_bytes());
+        stage.turn(Wait::forever());
+        stage.events();
+        stage.give_back();
+      }
+      stage.slots();
+      drop(far);
+      stage.turn(Wait::forever());
+      stage.events();
+    }
+  }
+
+  /// The other end sends something and goes before the ring asks for anything. The
+  /// receive brings the bytes, and then the end.
+  fn ring_receive_behind_the_end(stage, 8) {
+    let ends = [stage.adopt(), stage.adopt_tcp()];
+    for (token, (socket, far)) in (1..).zip(ends) {
+      stage.world.send(&far, b"last");
+      drop(far);
+      stage.wait_until(socket, PollFlags::RDHUP);
+      stage.recv(socket, token);
+      for _ in 0..3 {
+        stage.turn(Wait::up_to(BRIEFLY));
+        stage.events();
+      }
+      stage.give_back();
+    }
+  }
+
+  /// The peer resets the connection. The receive brings what came before that, and
+  /// says that the connection has failed.
+  fn ring_receive_until_a_reset(stage, 8) {
+    let (socket, far) = stage.adopt_tcp();
+    stage.recv(socket, 1);
+    stage.turn(Wait::now());
+    stage.world.send(&far, b"last");
+    stage.world.reset(far);
+    stage.wait_until(socket, PollFlags::RDHUP);
+    for _ in 0..2 {
+      stage.turn(Wait::up_to(BRIEFLY));
+      stage.events();
+    }
+  }
+
+  /// Which ones have to wait depends on the kernel.
+  fn ring_receives_wait(stage, 8) {
+    let ends = (0..5).map(|_| stage.adopt()).collect();
+    stage.receive_in_line(ends);
+  }
+
+  /// Here it also depends on the kernel whether an idle one is among them.
+  fn ring_tcp_receives_wait(stage, 8) {
+    let ends = (0..5).map(|_| stage.adopt_tcp()).collect();
+    stage.receive_in_line(ends);
+  }
+
+  /// A receive is cancelled while it waits for its peer, while it waits for a
+  /// buffer, and when it has brought something that nobody has read.
+  fn ring_receive_cancelled(stage, 8) {
+    let (first, first_far) = stage.adopt_tcp();
+    let (second, second_far) = stage.adopt_tcp();
+    let ops = [stage.recv(first, 1), stage.recv(second, 2)];
+    stage.turn(Wait::now());
+    stage.ring().cancel(ops[0]);
+    stage.turn(Wait::now());
+    stage.events();
+    // It uses up every buffer, and the script keeps them all.
+    stage.world.send(&second_far, &vec![b'x'; 5 * 4096]);
+    stage.wait_until(second, PollFlags::IN);
+    for _ in 0..3 {
+      stage.turn(Wait::up_to(BRIEFLY));
+      while let Some(happened) = stage.ring().next() {
+        let Happened::Received { lease, .. } = happened else {
+          panic!("not bytes: {happened:?}");
+        };
+        stage.held.push_back(lease);
+      }
+    }
+    stage.slots();
+    stage.ring().cancel(ops[1]);
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.held.clear();
+    let third = stage.recv(first, 3);
+    stage.turn(Wait::now());
+    stage.world.send(&first_far, b"late");
+    stage.turn(Wait::forever());
+    stage.ring().cancel(third);
+    stage.events();
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    // The entry of a Unix socket is over by then.
+    let (unix, unix_far) = stage.adopt();
+    let fourth = stage.recv(unix, 4);
+    stage.turn(Wait::now());
+    stage.world.send(&unix_far, b"late");
+    stage.turn(Wait::forever());
+    stage.ring().cancel(fourth);
+    stage.events();
+  }
+
+  /// A server. It closes one connection while an accept waits for the next, and the
+  /// peer sees the end.
+  fn ring_accept(stage, 8) {
+    let listener = stage.world.listener();
+    let Ok(listener) = stage.ring().adopt(listener) else {
+      panic!("the ring has no place left");
+    };
+    for token in 0..2 {
+      stage.ring().accept(listener, token).unwrap();
+    }
+    stage.turn(Wait::now());
+    stage.events();
+    let far = stage.connect(listener);
+    stage.turn(Wait::forever());
+    stage.events();
+    let socket = stage.accepted[0];
+    stage.recv(socket, 10);
+    stage.world.send(&far, b"hello");
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.give_back();
+    stage.ring().close(socket, 11);
+    stage.turn(Wait::forever());
+    stage.events();
+    let ends = stage.world.ends(&far);
+    stage.note(format!("the far end sees the end: {ends}"));
+    stage.ring().close(listener, 12);
+    stage.turn(Wait::forever());
+    stage.events();
+  }
+
   /// A wake from another thread while the ring waits, one before it does, and
   /// one in a wait for more, which ends with its time.
   fn ring_wake(stage, 8) {
@@ -997,6 +1773,7 @@ ring_scripts! {
       stage.poll(socket, false, token);
       stage.poll(socket, true, 10 + token);
     }
+    stage.recv(socket, 20);
     stage.turn(Wait::now());
     stage.poll(socket, false, 3);
     stage.ring().close(closing, 4);
@@ -1005,9 +1782,12 @@ ring_scripts! {
     let goes_on = stage.world.goes_on(&far);
     stage.note(format!("left: {left}, ends: {ends}, goes on: {goes_on}"));
     stage.poll(socket, true, 5);
+    stage.recv(socket, 21);
     stage.turn(Wait::now());
+    stage.slots();
     stage.ring = None;
     let ends = stage.world.ends(&far);
     stage.note(format!("the far end sees the end: {ends}"));
+    stage.slots();
   }
 }
