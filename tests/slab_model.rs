@@ -10,11 +10,11 @@ mod pool_model;
 #[path = "support/window_model.rs"]
 mod window_model;
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 use memslab::{
-  CheckoutError, ClassSpec, HeapBufPool, HeapFallback, LocalSlabPool, PoolConfig, SizeClass,
-  SlabLease,
+  CheckoutError, ClassSpec, HeapBufPool, HeapFallback, LocalSlabPool, PoolConfig, SharedLease,
+  SizeClass, SlabLease,
 };
 use pool_model::{Expect, PoolModel, check_window};
 use proptest::prelude::*;
@@ -31,7 +31,7 @@ const FOUR_CLASSES: [ClassSpec; 4] = [
   ClassSpec::new(16384, 1),
 ];
 
-/// The most leases a script holds at once.
+/// The most leases a script holds at once, and the most readers of shared ones.
 const MAX_LIVE: usize = 8;
 
 /// Whether a trim gives memory back in this build: the arenas are mapped, or
@@ -59,6 +59,11 @@ enum Op {
   IntoVec(usize),
   ToVec(usize),
   Drop(usize),
+  /// Shares a lease with readers, of which this makes the first.
+  Share(usize),
+  /// One more reader beside this one.
+  Read(usize),
+  DropReader(usize),
   ClonePool,
   DropPool,
 }
@@ -73,6 +78,9 @@ fn op() -> impl Strategy<Value = Op> {
     1 => any::<usize>().prop_map(Op::IntoVec),
     1 => any::<usize>().prop_map(Op::ToVec),
     2 => any::<usize>().prop_map(Op::Drop),
+    2 => any::<usize>().prop_map(Op::Share),
+    2 => any::<usize>().prop_map(Op::Read),
+    3 => any::<usize>().prop_map(Op::DropReader),
     1 => Just(Op::ClonePool),
     1 => Just(Op::DropPool),
   ]
@@ -91,6 +99,23 @@ struct Live {
   lease: SlabLease,
   model: Model,
   slot: Option<(usize, u16)>,
+}
+
+/// A reader of a lease that was shared.
+#[derive(Clone)]
+struct Reader {
+  shared: SharedLease,
+  /// All readers of one lease have one of these, so its `Rc` counts them as the pool
+  /// has to.
+  of: Rc<Shared>,
+}
+
+/// A lease that was shared, as it was then.
+struct Shared {
+  data: Vec<u8>,
+  start: usize,
+  cap: usize,
+  slot: (usize, u16),
 }
 
 fn slot_of(lease: &SlabLease) -> Option<(usize, u16)> {
@@ -215,6 +240,7 @@ fn relocate(
 fn invariants(
   handles: &[LocalSlabPool],
   leases: &[Live],
+  readers: &[Reader],
   model: &PoolModel,
   classes: &[SizeClass],
 ) -> Result<(), TestCaseError> {
@@ -247,6 +273,18 @@ fn invariants(
         "two leases overlap"
       );
     }
+    for Reader { of, .. } in readers {
+      prop_assert!(
+        start + a.model.cap <= of.start || of.start + of.cap <= start,
+        "a lease overlaps with a slot that is read"
+      );
+    }
+  }
+  for (index, reader) in readers.iter().enumerate() {
+    prop_assert!(
+      reader.shared.data() == reader.of.data,
+      "reader {index}: other bytes"
+    );
   }
   if let Some(pool) = handles.first() {
     for (index, &class) in classes.iter().take(CLASSES.len()).enumerate() {
@@ -297,6 +335,7 @@ fn pool_case(
   let classes: Vec<SizeClass> = names.classes().map(|(class, _)| class).collect();
   let mut model = PoolModel::new(&CLASSES, fallback, max_heap_len as usize);
   let mut leases: Vec<Live> = Vec::new();
+  let mut readers: Vec<Reader> = Vec::new();
   for op in ops {
     match op {
       Op::Checkout(min_len) => {
@@ -411,6 +450,52 @@ fn pool_case(
         drop(live);
         model.give_back(slot);
       }
+      Op::Share(k) => {
+        if leases.is_empty() || readers.len() == MAX_LIVE {
+          continue;
+        }
+        let index = k % leases.len();
+        let Live {
+          lease,
+          model: window,
+          slot,
+        } = leases.remove(index);
+        let start = lease.as_ptr().addr();
+        match (lease.into_shared(), slot) {
+          (Ok(shared), Some(slot)) => readers.push(Reader {
+            shared,
+            of: Rc::new(Shared {
+              data: window.data.into(),
+              start,
+              cap: window.cap,
+              slot,
+            }),
+          }),
+          (Err(lease), None) => leases.insert(
+            index,
+            Live {
+              lease,
+              model: window,
+              slot,
+            },
+          ),
+          (shared, _) => prop_assert!(false, "shared: {}, slot: {slot:?}", shared.is_ok()),
+        }
+      }
+      Op::Read(k) => {
+        if !readers.is_empty() && readers.len() < MAX_LIVE {
+          readers.push(readers[k % readers.len()].clone());
+        }
+      }
+      Op::DropReader(k) => {
+        if readers.is_empty() {
+          continue;
+        }
+        let Reader { shared, of } = readers.remove(k % readers.len());
+        drop(shared);
+        // The last one gives the slot back.
+        model.give_back(Rc::into_inner(of).map(|of| of.slot));
+      }
       Op::ClonePool => {
         if let Some(pool) = handles.first() {
           handles.push(pool.clone());
@@ -420,7 +505,7 @@ fn pool_case(
         handles.pop();
       }
     }
-    invariants(&handles, &leases, &model, &classes)?;
+    invariants(&handles, &leases, &readers, &model, &classes)?;
   }
   Ok(())
 }

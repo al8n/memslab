@@ -26,16 +26,16 @@
 //! | 8 | `compact()` |
 //! | 9 | `clear()` |
 //! | 10 | `relocate(arg)` |
-//! | 11 | `into_vec()`: heap-backed, compared and gone; slab-backed, back unchanged |
-//! | 12 | `to_vec()`, compared |
-//! | 13 | a drop of the lease |
+//! | 11 | `into_vec()`: heap-backed, compared and gone; slab-backed, back unchanged. With bit 0 of `arg` set `into_shared()`: slab-backed, a reader; heap-backed, back unchanged |
+//! | 12 | `to_vec()`, compared. With bit 0 of `arg` set, one more reader beside reader `(arg >> 1) % readers`, of at most 8 |
+//! | 13 | a drop of the lease. With bit 0 of `arg` set, a drop of reader `(arg >> 1) % readers` |
 //! | 14 | an overwrite through `data_mut()` |
 //! | 15 | `arg` odd: `trim((arg >> 1) % 4)`. Even: a drop of the pool handle; later checkouts and trims are skipped |
 //!
 //! After each operation, the harness first folds every byte of the acted-on
 //! lease's `data()` through `black_box`, so a read past the window reaches
-//! AddressSanitizer, and only then compares every lease, and, while the handle
-//! lives, the statistics, with the model.
+//! AddressSanitizer, and only then compares every lease, every reader, and, while
+//! the handle lives, the statistics, with the model.
 //!
 //! The over-read canary's seed is `00 00 | 00 00 40 | 02 00 40`: no wipe,
 //! `Never`, `checkout(16384)`, which is class 2's one slot, the last of its
@@ -45,12 +45,12 @@
 #[path = "../../tests/support/pool_model.rs"]
 mod pool_model;
 
-use std::{collections::VecDeque, hint::black_box};
+use std::{collections::VecDeque, hint::black_box, rc::Rc};
 
 use libfuzzer_sys::fuzz_target;
 use memslab::{
   CheckoutError, ClassSpec, FillError, HeapFallback, LeaseError, LocalSlabPool, PoolConfig,
-  SizeClass, SlabLease,
+  SharedLease, SizeClass, SlabLease,
 };
 use pool_model::{Expect, PoolModel, check_window};
 
@@ -67,7 +67,7 @@ const NAMES: [ClassSpec; 4] = [
 
 const MAX_HEAP_LENS: [u32; 8] = [0, 4095, 4096, 8192, 16384, 32768, 65536, 16 << 20];
 
-/// The most leases a script holds at once.
+/// The most leases a script holds at once, and the most readers of shared ones.
 const MAX_LIVE: usize = 8;
 
 /// A live lease, and its window as the model has it.
@@ -93,6 +93,23 @@ impl Live {
   fn spare(&self) -> usize {
     self.cap - self.head - self.data.len()
   }
+}
+
+/// A reader of a lease that was shared.
+#[derive(Clone)]
+struct Reader {
+  shared: SharedLease,
+  /// All readers of one lease have one of these, so its `Rc` counts them as the pool
+  /// has to.
+  of: Rc<Shared>,
+}
+
+/// A lease that was shared, as it was then.
+struct Shared {
+  data: Vec<u8>,
+  start: usize,
+  cap: usize,
+  slot: (usize, u16),
 }
 
 fn slot_of(lease: &SlabLease) -> Option<(usize, u16)> {
@@ -213,9 +230,15 @@ fn relocate(live: &mut Vec<Live>, index: usize, min_len: usize, model: &mut Pool
   }
 }
 
-/// Every lease's window and slot, the disjointness of their memory, and,
-/// while the handle lives, the statistics, against the model.
-fn check(live: &[Live], model: &PoolModel, pool: Option<&LocalSlabPool>, classes: &[SizeClass]) {
+/// Every lease's window and slot, every reader's bytes, the disjointness of their
+/// memory, and, while the handle lives, the statistics, against the model.
+fn check(
+  live: &[Live],
+  readers: &[Reader],
+  model: &PoolModel,
+  pool: Option<&LocalSlabPool>,
+  classes: &[SizeClass],
+) {
   let mut bases = [None; CLASSES.len()];
   for (index, a) in live.iter().enumerate() {
     if let Err(why) = check_window(&a.lease, &a.data, a.head, a.cap) {
@@ -238,6 +261,18 @@ fn check(live: &[Live], model: &PoolModel, pool: Option<&LocalSlabPool>, classes
         "two leases overlap"
       );
     }
+    for Reader { of, .. } in readers {
+      assert!(
+        start + a.cap <= of.start || of.start + of.cap <= start,
+        "a lease overlaps with a slot that is read"
+      );
+    }
+  }
+  for (index, reader) in readers.iter().enumerate() {
+    assert!(
+      reader.shared.data() == reader.of.data,
+      "reader {index}: other bytes"
+    );
   }
   if let Some(pool) = pool {
     for (index, &class) in classes.iter().take(CLASSES.len()).enumerate() {
@@ -274,11 +309,13 @@ fuzz_target!(|bytes: &[u8]| {
   let classes: Vec<SizeClass> = names.classes().map(|(class, _)| class).collect();
   let mut model = PoolModel::new(&CLASSES, fallback, max_heap_len as usize);
   let mut live: Vec<Live> = Vec::new();
+  let mut readers: Vec<Reader> = Vec::new();
 
   for op in ops.chunks_exact(3) {
     let opcode = op[0];
     let arg = usize::from(u16::from_le_bytes([op[1], op[2]]));
     let index = (!live.is_empty()).then(|| usize::from(opcode >> 4) % live.len());
+    let reader = (arg % 2 == 1 && !readers.is_empty()).then(|| (arg >> 1) % readers.len());
     let acted = match (opcode & 15, index) {
       (0, _) => match &pool {
         Some(handle) if live.len() < MAX_LIVE => {
@@ -391,6 +428,26 @@ fuzz_target!(|bytes: &[u8]| {
         relocate(&mut live, i, arg, &mut model);
         Some(i)
       }
+      (11, Some(i)) if arg % 2 == 1 => {
+        if readers.len() < MAX_LIVE {
+          let entry = live.remove(i);
+          let start = entry.lease.as_ptr().addr();
+          match (entry.lease.into_shared(), entry.slot) {
+            (Ok(shared), Some(slot)) => readers.push(Reader {
+              shared,
+              of: Rc::new(Shared {
+                data: entry.data.into(),
+                start,
+                cap: entry.cap,
+                slot,
+              }),
+            }),
+            (Err(lease), None) => live.insert(i, Live { lease, ..entry }),
+            (shared, slot) => panic!("shared: {}, slot: {slot:?}", shared.is_ok()),
+          }
+        }
+        None
+      }
       (11, Some(i)) => {
         let entry = live.remove(i);
         let data: Vec<u8> = entry.data.iter().copied().collect();
@@ -411,10 +468,27 @@ fuzz_target!(|bytes: &[u8]| {
           }
         }
       }
+      (12, _) if arg % 2 == 1 => {
+        if let Some(reader) = reader
+          && readers.len() < MAX_LIVE
+        {
+          readers.push(readers[reader].clone());
+        }
+        None
+      }
       (12, Some(i)) => {
         let data: Vec<u8> = live[i].data.iter().copied().collect();
         assert_eq!(live[i].lease.to_vec().expect("the copy is allocated"), data);
         Some(i)
+      }
+      (13, _) if arg % 2 == 1 => {
+        if let Some(reader) = reader {
+          let Reader { shared, of } = readers.remove(reader);
+          drop(shared);
+          // The last one gives the slot back.
+          model.give_back(Rc::into_inner(of).map(|of| of.slot));
+        }
+        None
       }
       (13, Some(i)) => {
         let entry = live.remove(i);
@@ -464,6 +538,6 @@ fuzz_target!(|bytes: &[u8]| {
           .fold(0_u8, |acc, &byte| acc ^ black_box(byte)),
       );
     }
-    check(&live, &model, pool.as_ref(), &classes);
+    check(&live, &readers, &model, pool.as_ref(), &classes);
   }
 });

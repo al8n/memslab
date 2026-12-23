@@ -16,6 +16,7 @@
 - `ResolvedConfig::footprint`: every byte that a pool will take, before it is built.
 - `LocalSlabPool::checkout_slot`: a slot or nothing, never a heap lease. `LocalSlabPool::zeroize_on_return`: whether the pool's leases wipe what they committed.
 - `LocalSlabPool::trim`, and its report `Trimmed`: the memory of free slots goes back to the system, in the whole pages that no other slot touches.
+- `SlabLease::into_shared` and `SharedLease`: the data of a slab lease for several readers, such as one message that goes to many connections. A clone copies no byte and allocates nothing, and the slot goes back with the last of them.
 - The constants `DEFAULT_SLOT_ALIGN`, `MAX_CLASSES` and `MAX_SLOTS`.
 - The `std` tier depends on rustix 1.1.6, with `param` and `use-libc-auxv`, on Unix other than ESP-IDF, for the page size, and on Linux with `mm` and `process` too, for the mapped arenas.
 - `ScratchSlab`, `ScratchGuard`, `ScratchScope` and `ScratchBusy`, behind `alloc` or `std`: a safe, reusable per-worker scratch buffer, zeroed once at construction, with bump scopes, dynamic shared borrows and an optional wipe, under which every access opens on zeros.

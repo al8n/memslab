@@ -1,7 +1,7 @@
 use core::mem::MaybeUninit;
 use std::{format, panic, rc::Rc, vec, vec::Vec};
 
-use super::{Backing, PoolInner, SlabLease, heap_parts};
+use super::{Backing, PoolInner, SharedLease, SlabLease, heap_parts};
 use crate::{
   BufLease, BufPool, CheckoutError, ClassSpec, FillError, LeaseError, LocalSlabPool, NoSpace,
   PoolConfig, SizeClass, SlotId, Underflow,
@@ -420,8 +420,8 @@ fn a_detached_lease_wipes_nothing() {
 #[test]
 fn lease_is_static_unpin_and_neither_send_nor_sync() {
   // The ambiguous-impl trick: `some_item` resolves only while exactly one
-  // impl applies, so these calls compile only while `SlabLease` is neither
-  // `Send` nor `Sync`.
+  // impl applies, so these calls compile only while a lease is neither `Send`
+  // nor `Sync`.
   trait AmbiguousIfSend<A> {
     fn some_item() {}
   }
@@ -437,6 +437,9 @@ fn lease_is_static_unpin_and_neither_send_nor_sync() {
   static_unpin::<SlabLease>();
   <SlabLease as AmbiguousIfSend<_>>::some_item();
   <SlabLease as AmbiguousIfSync<_>>::some_item();
+  static_unpin::<SharedLease>();
+  <SharedLease as AmbiguousIfSend<_>>::some_item();
+  <SharedLease as AmbiguousIfSync<_>>::some_item();
 }
 
 #[test]

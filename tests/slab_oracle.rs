@@ -15,7 +15,8 @@ mod counting;
 
 use counting::{Counting, Counts, measure};
 use memslab::{
-  BuildError, CheckoutError, ClassSpec, LocalSlabPool, PoolConfig, ResolvedConfig, SlabLease,
+  BuildError, CheckoutError, ClassSpec, LocalSlabPool, PoolConfig, ResolvedConfig, SharedLease,
+  SlabLease,
 };
 
 #[global_allocator]
@@ -114,15 +115,16 @@ fn probed() -> [u8; 12] {
   first
 }
 
+/// For each class its counts, its stack and its arena, and then the `Rc`.
 #[test]
-fn pool_build_allocates_a_stack_and_an_arena_per_class_and_the_rc() {
+fn a_pool_takes_all_its_blocks_when_it_is_built() {
   let one = resolved(&[ClassSpec::new(4096, 2)]);
   let (pool, counts) = measure(|| LocalSlabPool::from_resolved(&one));
-  assert_eq!(counts, c(2 + ARENA, 0, 0));
+  assert_eq!(counts, c(3 + ARENA, 0, 0));
   drop(pool);
   let two = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(8192, 1)]);
   let (pool, counts) = measure(|| LocalSlabPool::from_resolved(&two));
-  assert_eq!(counts, c(3 + 2 * ARENA, 0, 0));
+  assert_eq!(counts, c(5 + 2 * ARENA, 0, 0));
   drop(pool);
 }
 
@@ -165,6 +167,27 @@ fn a_trim_allocates_nothing() {
   });
   assert_eq!(counts, Counts::default());
   drop(held);
+}
+
+/// One message for many readers: no copy of it, and no block for them.
+#[test]
+fn sharing_allocates_nothing() {
+  let pool = pool(&[ClassSpec::new(4096, 2)]);
+  let class = pool.class_for(0).unwrap();
+  let mut readers: Vec<SharedLease> = Vec::with_capacity(100);
+  let ((), counts) = measure(|| {
+    for round in 0..10 {
+      let mut lease = pool.checkout_slot(class).unwrap();
+      lease.extend_from_slice(&[round; 1000]).unwrap();
+      let message = lease.into_shared().unwrap();
+      readers.extend((0..100).map(|_| message.clone()));
+      drop(message);
+      assert!(readers.iter().all(|reader| reader.data() == [round; 1000]));
+      readers.clear();
+    }
+  });
+  assert_eq!(counts, Counts::default());
+  assert_eq!(pool.stats(class).unwrap().free(), 2);
 }
 
 /// `checkout_slot` on an empty class is nothing, not even a heap lease that
@@ -257,38 +280,25 @@ fn arenas_are_freed_exactly_when_the_last_handle_or_lease_drops() {
     drop(clone);
   });
   assert_eq!(counts, Counts::default());
-  // The last `Rc`: the arena, its free stack and the `Rc`'s block.
+  // The last `Rc`: the arena, its free stack, its counts and the `Rc`'s block.
   let ((), counts) = measure(|| drop(lease));
-  assert_eq!(counts, c(0, 2 + ARENA, 0));
+  assert_eq!(counts, c(0, 3 + ARENA, 0));
 }
 
+/// Whichever block of a pool of two classes is refused, the pool names the class
+/// that it was for, and frees every block that it had.
 #[test]
-fn a_failed_stack_allocation_is_alloc_and_allocates_nothing() {
-  let config = resolved(&[ClassSpec::new(4096, 2)]);
-  counting::fail_nth_alloc(0);
-  let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&config));
-  assert_eq!(alloc_fault(refused), (0, 4096, 2));
-  assert_eq!(counts, Counts::default());
-}
-
-#[test]
-fn a_failed_arena_frees_what_the_build_made() {
-  // The free stack is allocated, the arena is refused, and the stack's own
-  // drop frees it.
-  if ARENA == 1 {
-    let one = resolved(&[ClassSpec::new(4096, 2)]);
-    counting::fail_nth_alloc(1);
-    let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&one));
-    assert_eq!(alloc_fault(refused), (0, 4096, 2));
-    assert_eq!(counts, c(1, 1, 0));
-  }
-  // Class 0 builds whole; class 1's free stack is refused, and class 0's
-  // arena and stack are freed.
+fn a_refused_block_frees_what_the_build_made() {
   let two = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(8192, 1)]);
-  counting::fail_nth_alloc(1 + ARENA as u32);
-  let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&two));
-  assert_eq!(alloc_fault(refused), (1, 8192, 1));
-  assert_eq!(counts, c(1 + ARENA, 1 + ARENA, 0));
+  // For each class its counts, its stack and its arena.
+  let of_a_class = 2 + ARENA;
+  for refused in 0..2 * of_a_class {
+    counting::fail_nth_alloc(refused as u32);
+    let (pool, counts) = measure(|| LocalSlabPool::from_resolved(&two));
+    let class = [(0, 4096, 2), (1, 8192, 1)][usize::from(refused >= of_a_class)];
+    assert_eq!(alloc_fault(pool), class, "block {refused}");
+    assert_eq!(counts, c(refused, refused, 0), "block {refused}");
+  }
 }
 
 /// The same, where the system refuses. The second arena takes nearly 128 TiB,
@@ -302,7 +312,7 @@ fn a_refused_mapping_frees_what_the_build_made() {
   let config = resolved(&[ClassSpec::new(4096, 2), ClassSpec::new(0xFFFF_F000, 32_768)]);
   let (refused, counts) = measure(|| LocalSlabPool::from_resolved(&config));
   assert_eq!(alloc_fault(refused), (1, 0xFFFF_F000, 32_768));
-  assert_eq!(counts, c(2, 2, 0));
+  assert_eq!(counts, c(4, 4, 0));
 }
 
 #[test]

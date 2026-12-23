@@ -3,7 +3,7 @@
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Only it builds a lease, through two
+//! This module is a capsule (design §4). Only it builds a lease, through three
 //! builders:
 //! - `SlabLease::from_slot`, which is private to this module. Its two callers,
 //!   `SlabLease::checkout_class` and `SlabLease::checkout_slot`, pop the `Slot`
@@ -12,17 +12,19 @@
 //! - `SlabLease::from_heap`, which takes a [`HeapParts`]: a heap buffer's raw
 //!   parts, and the `Rc` of the pool that allocated for it. Only `heap_parts`
 //!   makes one, and it is affine, so no caller can forge one or hand one
-//!   buffer to two leases.
+//!   buffer to two leases;
+//! - the drop of the last share of a slot, in `shared.rs`, which puts together
+//!   again what [`SlabLease::into_shared`] took apart.
 //!
 //! **U0, the ownership invariant.** While a lease lives, the bytes
 //! `[base, base + cap)` are its alone, and they stay allocated:
 //! - slab-backed: `base` and `cap` are the `Slot`'s pointer and length, set
 //!   together by `from_slot`. `slab/arena.rs` promises that the pointer is
 //!   valid for those bytes and that nothing else refers to them while the
-//!   `Slot` exists. The `Slot` is unique: only `Arena::pop` makes one, it is
-//!   affine, and I3 holds. The lease's `Rc` keeps alive the `PoolInner` whose
-//!   `Arenas` own the slot's arena, and an arena with a `Slot` out is never
-//!   freed (§3.3);
+//!   `Slot` exists. The `Slot` is unique: only `Arena::pop` makes one, and
+//!   `Arenas::unshare` makes it again, it is affine, and I3 and I5 hold. The
+//!   lease's `Rc` keeps alive the `PoolInner` whose `Arenas` own the slot's
+//!   arena, and an arena with a `Slot` out is never freed (§3.3);
 //! - heap-backed: `base` and `cap` are the raw parts of a `Vec<u8>` that
 //!   `heap_parts` took from `Vec::into_raw_parts`, and that one `HeapParts`
 //!   carried to this lease alone;
@@ -79,6 +81,8 @@
 //! | `relocate`, with room | as `compact` | as `compact` | — | As `compact`. |
 //! | `relocate`, to a new lease | — | — | — | It consumes the lease. The new lease is a checkout, filled by `extend_from_slice`. |
 //! | `into_vec` (heap-backed) | — | — | — | It consumes the lease, and sets the backing to detached. |
+//! | `into_shared` (slab-backed) | — | — | — | As `into_vec`. The window goes into the `SharedLease`, which never changes it. |
+//! | the last share's drop | the shared one | the shared one | the shared one | It is the window that `into_shared` found, and nobody has written since. |
 //! | `drop` | — | — | — | It wipes, then returns the memory. Nothing reads the lease afterwards. |
 //!
 //! No method lends `[0, head)` or `[head, end)` as `MaybeUninit`, so safe
@@ -128,6 +132,10 @@ use crate::{
   NoSpace, Oversize, RelocateError, ResolvedConfig, SizeClass, SlotId, Underflow,
   traits::commit_ok,
 };
+
+mod shared;
+
+pub use shared::SharedLease;
 
 /// The `flags` bit for `zeroize_on_return`.
 const ZEROIZE: u8 = 1;

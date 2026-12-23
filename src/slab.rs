@@ -8,7 +8,8 @@
 //! - `arena.rs` is a capsule: the arenas, their free stacks, and the affine
 //!   `Slot` (U2, U3, U3a, U12, U16 and U18).
 //! - `lease.rs` is a capsule: `PoolInner`, and `SlabLease`'s window (U0, U4a,
-//!   U4 to U9, and U11).
+//!   U4 to U9, and U11). Its part `lease/shared.rs` has the readers of a slot that
+//!   is shared (U20 and U21).
 //! - `pool.rs` is safe code: `LocalSlabPool`, `ClassStats`, and the fallback
 //!   policy.
 //!
@@ -67,6 +68,6 @@ mod lease;
 
 mod pool;
 
-pub use lease::SlabLease;
+pub use lease::{SharedLease, SlabLease};
 pub use pages::Trimmed;
 pub use pool::{__build_arenas_and_drop, ClassStats, LocalSlabPool};

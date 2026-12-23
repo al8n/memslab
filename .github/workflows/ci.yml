@@ -406,6 +406,19 @@ jobs:
           bash ci/must_fail.sh "the alias canary under miri"
           'Undefined Behavior' 'but that tag does not exist in the borrow stack for this location'
           -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_double_lease_writes
+      # The slot goes back while somebody still reads it, so the next lease of it
+      # pops the reader's tag, and the reader's next look finds that out: `trying
+      # to retag from <TAG> for SharedReadOnly permission at ALLOC[..], but that
+      # tag does not exist in the borrow stack for this location`.
+      - name: The share canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_share
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: >-
+          bash ci/must_fail.sh "the share canary under miri"
+          'Undefined Behavior' 'but that tag does not exist in the borrow stack for this location'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_shared_read
       # The full lease's slot-sized tag does not cover its live neighbour's
       # first byte: `trying to retag from <TAG> for SharedReadOnly permission at
       # ALLOC[..], but that tag does not exist in the borrow stack for this
@@ -518,6 +531,17 @@ jobs:
           bash ci/must_fail.sh "the alias canary under miri"
           'Undefined Behavior' 'is forbidden'
           -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_double_lease_writes
+      # Under Tree Borrows the next lease's write is a foreign one to the reader:
+      # `reborrow through <TAG> at ALLOC[..] is forbidden`.
+      - name: The share canary under miri (MUST FAIL)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_canary_share
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows
+        run: >-
+          bash ci/must_fail.sh "the share canary under miri"
+          'Undefined Behavior' 'is forbidden'
+          -- cargo miri test --target ${{ matrix.target }} --test canary -- --exact slab_shared_read
       # Recorded, not required: Tree Borrows reports the cross-slot read only
       # once the neighbour has been written, which this carrier does. Pinned
       # locally on 2026-12-18: reported, `reborrow through <TAG> at ALLOC[..]
@@ -631,6 +655,16 @@ jobs:
           bash ci/must_fail.sh "the reuse canary under ASan"
           'ERROR: AddressSanitizer: use-after-poison' 'READ of size 1'
           -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_read_after_return
+      # The slot goes back with the last reader but one, and is poisoned, so the
+      # last one reads poisoned memory.
+      - name: The share canary under ASan, with poison (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memslab_asan_poison --cfg memslab_canary_share
+          ASAN_OPTIONS: detect_odr_violation=0
+        run: >-
+          bash ci/must_fail.sh "the share canary under ASan"
+          'ERROR: AddressSanitizer: use-after-poison' 'READ of size 1'
+          -- cargo test --target x86_64-unknown-linux-gnu --test canary -- --exact slab_shared_read
       # MSan runs with no rustix cfg; `--cfg rustix_use_libc` is the
       # recorded fallback, if this run reports inside rustix.
       - name: The slab uninit canary under MSan, heap arena (MUST FAIL)

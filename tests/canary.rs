@@ -19,6 +19,8 @@
 //!   `--cfg memslab_canary_alias`, both lease the same slot.
 //! - `slab_read_after_return` returns a slot and checks it out again. Under
 //!   `--cfg memslab_canary_reuse`, the return reads the slot after its push.
+//! - `slab_shared_read` reads through one of two shares after the other is gone.
+//!   Under `--cfg memslab_canary_share`, that one has given the slot back.
 //!
 //! Each fold passes every byte through `black_box`, so each read is one byte
 //! wide whatever the vectorizer does. CI runs each carrier under its cfg, and
@@ -135,6 +137,25 @@ fn slab_read_after_return() {
   drop(lease);
   let again = pool.checkout(0).unwrap();
   assert_eq!(again.slot().map(|(_, id)| id.get()), Some(0));
+}
+
+#[test]
+fn slab_shared_read() {
+  let pool = slab(&[ClassSpec::new(4096, 1)]);
+  let mut lease = pool.checkout(0).unwrap();
+  lease.extend_from_slice(&[7; 8]).unwrap();
+  let first = lease.into_shared().unwrap();
+  let last = first.clone();
+  drop(first);
+  let checksum = last
+    .data()
+    .iter()
+    .fold(0_u8, |acc, &byte| acc.wrapping_add(black_box(byte)));
+  assert_eq!(checksum, 56);
+  // The slot is out, so this one is of the heap.
+  let mut next = pool.checkout(0).unwrap();
+  next.extend_from_slice(&[9; 8]).unwrap();
+  assert_eq!(last.data(), [7; 8]);
 }
 
 /// What the branch above calls. It is never inlined, so the branch stays a

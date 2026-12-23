@@ -1,6 +1,7 @@
 //! The slab arenas (design §3.3): [`Arena`], fixed-size slots in one
 //! allocation with a stack of its free slot ids; [`Arenas`], one arena per
-//! size class; and [`Slot`], the affine token for one slot that is out.
+//! size class, and a count for each slot; [`Slot`], the affine token for one slot
+//! that is out; and [`Share`], one of the tokens for a slot that has many.
 //!
 //! # The capsule
 //!
@@ -21,10 +22,11 @@
 //!
 //! # I3, the partition
 //!
-//! For each arena, the free ids `free[..top]` and the `Slot`s that are out
-//! partition `0..slots`: each id is in exactly one place. The one exception
-//! is an id whose `Slot` was dropped without a push, which is in neither, for
-//! good. The writers of the partition are all here:
+//! For each arena, the free ids `free[..top]`, the `Slot`s that are out and the
+//! ids that are shared partition `0..slots`: each id is in exactly one place. The
+//! one exception is an id whose `Slot`, or whose last `Share`, was dropped without
+//! being given back, which is in none, for good. The writers of the partition are
+//! all here:
 //!
 //! | Writer | `free` and `top` | Why I3 holds |
 //! |---|---|---|
@@ -32,6 +34,8 @@
 //! | `pop` | `top - 1` | The id leaves the stack as its one `Slot` is made. |
 //! | `push` | `free[top] = id`, then `top + 1` | The `Slot` is consumed as its id returns, and only if it matches this arena and the stack has room. |
 //! | `trim`, through `sort_descending` | a permutation of `free[..top - keep]` | It only swaps two free ids, so the same ids are free, each once. |
+//! | `Arenas::share` | — | The `Slot` is consumed as the id's first `Share` is made. |
+//! | `Arenas::unshare` | — | The last `Share` is consumed as the `Slot` is made again (I5). |
 //!
 //! `trim` sorts the ids it goes through as `Arena::new` lays them out, largest
 //! at the bottom. So the ids that were never popped stay below all others, in
@@ -43,6 +47,22 @@
 //! the stack has room exactly when `free.get(top)` finds a cell. No `unsafe`
 //! block rests on I4. Were it broken, `push` would refuse early, which leaks,
 //! or accept only a `Slot` that matches this arena, which I3 bounds.
+//!
+//! # I5, the count of shares
+//!
+//! For each id, `counts` holds how many `Share`s of it exist, the forgotten ones
+//! among them, or `u32::MAX`, which it never leaves again.
+//!
+//! | Writer | The count | Why I5 holds |
+//! |---|---|---|
+//! | `share` | 0 to 1 | The first `Share` is made. |
+//! | `share_again` | `+1`, and no further than `u32::MAX` | One more is made. |
+//! | `unshare` | `-1`, unless it is `u32::MAX` | One is consumed. |
+//!
+//! So a count comes to 0 only with the last `Share`, and the slot in it is the only
+//! one again. A count at `u32::MAX` may stand for more `Share`s than it can say.
+//! Such a slot never comes back, which leaks it. If the count went round instead,
+//! four billion forgotten `Share`s would free a slot that others still read.
 //!
 //! # What `pop` promises another capsule
 //!
@@ -61,6 +81,11 @@
 //! The arena stays allocated while one of its `Slot`s is out: `Drop` frees it
 //! only when every id is home, and leaks it otherwise (§3.3).
 //!
+//! A `Share` keeps the first and the last of them for reads, and the arena stays
+//! allocated for it too. In place of the second, others refer to the bytes only
+//! through `Share`s of the same slot. And as long as one is out, no `Slot` names
+//! the id (I3, I5).
+//!
 //! A `Slot` carries its length, so a lease takes its capacity from the `Slot`
 //! that `pop`'s proof made, not from a second accessor. It costs one `u32`
 //! store in `pop`, and a `Slot` stays 16 bytes on 64-bit targets.
@@ -76,7 +101,10 @@
 //!   full: soundness rests on `Slot` being affine (U0), so no second `Slot` of
 //!   an id exists, and I3's gates, the pool model, the `lease_ops` fuzz target
 //!   and the alias canary, catch the rest.
-//! - A `Slot` dropped without a push is a leaked id, which is safe.
+//! - A `Slot` dropped without a push is a leaked id, which is safe. So is a slot
+//!   whose `Share`s do not all come back.
+//! - `share`, `share_again` and `unshare` test the slot's address and id as `push`
+//!   does. They find no count for a slot of another arena, and make nothing of it.
 //! - `trim` discards only bytes of slots whose ids it finds on the free stack.
 //!   It runs no code of a caller, and pops nothing, so they are free until it
 //!   returns.
@@ -85,11 +113,14 @@
 //! - `Slot::ptr` returns a raw pointer. Using it needs `unsafe`, in a capsule,
 //!   with its own proof.
 //!
-//! # The canary
+//! # The canaries
 //!
-//! `memslab_canary_alias`, a cfg that no shipped build sets, plants a defect
-//! here that miri must report (`tests/canary.rs`): `pop` does not store `top`,
-//! so the next pop leases the same slot again.
+//! Two cfgs that no shipped build sets each plant a defect here that CI's memory
+//! gates must report (`tests/canary.rs`):
+//! - `memslab_canary_alias`: `pop` does not store `top`, so the next pop leases the
+//!   same slot again;
+//! - `memslab_canary_share`: `unshare` takes the last `Share` but one for the last,
+//!   so the slot goes back while somebody still reads it.
 
 use core::{alloc::Layout, cell::Cell, mem::MaybeUninit, ptr::NonNull, slice};
 use std::vec::Vec;
@@ -146,10 +177,25 @@ pub(crate) struct Slot {
   id: SlotId,
 }
 
+/// One of the tokens of a slot that several can read. [`Arenas::share`] makes the
+/// first from the slot's `Slot`, and [`Arenas::share_again`] every other one from
+/// one that is there. [`Arenas::unshare`] consumes them, and makes the `Slot` again
+/// from the last.
+pub(crate) struct Share {
+  /// The slot, of which every one of its `Share`s has a copy. It leaves as a `Slot`
+  /// only with the last of them.
+  slot: Slot,
+  /// The slot's class.
+  class: SizeClass,
+}
+
 /// One arena per size class, and the specs they were built from.
 pub(crate) struct Arenas {
   /// The arena of each class; `None` past the last class.
   classes: [Option<Arena>; MAX_CLASSES],
+  /// For each class, how many `Share`s each of its slots has (I5). They lie apart
+  /// from the arenas, whose size is a part of every checkout.
+  counts: [Vec<Cell<u32>>; MAX_CLASSES],
   /// The exact spec of each built arena, in its first `count` places.
   specs: [ClassSpec; MAX_CLASSES],
   /// How many classes were built.
@@ -270,9 +316,9 @@ impl Arena {
     let start = unsafe { self.memory.base().add(off) };
     // SAFETY: U3a. `[start, start + len)` is slot `id`, which lies inside the
     // arena by U3's bound, and the arena is live (M1): it is released only in
-    // `Drop`. The id was on the free stack, so by I3 no `Slot` names it, and no
-    // reference to its bytes is live: this module never refers to slot memory
-    // through `base`. `MaybeUninit<u8>` needs no initialized byte.
+    // `Drop`. The id was on the free stack, so by I3 no `Slot` and no `Share`
+    // names it, and no reference to its bytes is live: this module never refers to
+    // slot memory through `base`. `MaybeUninit<u8>` needs no initialized byte.
     let bytes = unsafe { slice::from_raw_parts_mut(start.as_ptr().cast::<MaybeUninit<u8>>(), len) };
     // The `Slot`'s pointer comes from the slot-sized reborrow, so its tag
     // covers this slot and nothing else (§3.2).
@@ -351,9 +397,9 @@ impl Arena {
       // `whole_pages` rounds inward. `split_run` read each id of `run` from
       // `chosen`, which is a part of the free stack, and the ids are there
       // still: the sort swapped them among themselves, and nothing was popped
-      // since. So by I3 no `Slot` names one of these slots, and nothing refers
-      // to their bytes. Nothing relies on what they hold either: a lease
-      // starts with an empty window.
+      // since. So by I3 no `Slot` and no `Share` names one of these slots, and
+      // nothing refers to their bytes. Nothing relies on what they hold either: a
+      // lease starts with an empty window.
       let gone = unsafe { self.memory.discard(pages.clone()) };
       if gone {
         trimmed.add_pages(&pages, self.slot_size);
@@ -380,7 +426,7 @@ impl Arena {
     self.top.get()
   }
 
-  /// Whether every id is on the stack, so no `Slot` of this arena exists.
+  /// Whether every id is on the stack, so no slot of this arena is out.
   #[inline]
   fn is_full(&self) -> bool {
     self.top.get() == self.slots
@@ -413,14 +459,14 @@ impl Arena {
 impl Drop for Arena {
   #[inline]
   fn drop(&mut self) {
-    // A `Slot` is out: a forgotten lease, or a push that refused. The arena
-    // is leaked, so that `Slot`'s memory stays allocated (§3.3).
+    // A slot is out: a forgotten lease or share, or a push that refused. The arena
+    // is leaked, so that the slot's memory stays allocated (§3.3).
     if !self.is_full() {
       return;
     }
     // SAFETY: U2. Only this `Drop` releases the memory, once. Every id is on
-    // the stack, so by I3 no `Slot` of this arena exists, and no window into it
-    // remains.
+    // the stack, so by I3 no `Slot` and no `Share` of this arena exists, and no
+    // window into it remains.
     unsafe { self.memory.release() };
   }
 }
@@ -446,6 +492,21 @@ impl Slot {
   }
 }
 
+impl Share {
+  /// The slot's start. Reading through it needs `unsafe`, with its own proof, and
+  /// nobody may write through it.
+  #[inline]
+  pub(crate) fn ptr(&self) -> NonNull<u8> {
+    self.slot.ptr
+  }
+
+  /// The slot's class, and its id within its arena.
+  #[inline]
+  pub(crate) fn id(&self) -> (SizeClass, SlotId) {
+    (self.class, self.slot.id)
+  }
+}
+
 impl Arenas {
   /// One arena per class of `config`, built in order. A failure drops the
   /// arenas already built, which are full, so they are freed.
@@ -454,6 +515,7 @@ impl Arenas {
     let arena_align = config.arena_align();
     let mut arenas = Arenas {
       classes: [const { None }; MAX_CLASSES],
+      counts: [const { Vec::new() }; MAX_CLASSES],
       specs: [ClassSpec::new(0, 0); MAX_CLASSES],
       count: 0,
       arena_align,
@@ -463,7 +525,12 @@ impl Arenas {
       prefault: config.prefault(),
     };
     let places = arenas.classes.iter_mut().zip(arenas.specs.iter_mut());
-    for (position, (spec, (class, built))) in config.classes().iter().zip(places).enumerate() {
+    let places = places.zip(arenas.counts.iter_mut());
+    for (position, (spec, ((class, built), counts))) in
+      config.classes().iter().zip(places).enumerate()
+    {
+      let fault = ClassFault::new(position, spec.slot_size(), spec.slots());
+      *counts = zeroes(spec.slots()).ok_or(BuildError::Alloc(fault))?;
       let arena = Arena::new(
         spec.slot_size(),
         spec.slots(),
@@ -478,17 +545,73 @@ impl Arenas {
     Ok(arenas)
   }
 
-  /// The bytes that the arenas of `config` and their free stacks take. It
-  /// saturates.
+  /// The bytes that the arenas of `config` take, with their free stacks and their
+  /// counts. It saturates.
   #[inline]
   pub(crate) fn footprint(config: &ResolvedConfig) -> usize {
+    let each = size_of::<Cell<u16>>().saturating_add(size_of::<Cell<u32>>());
     config
       .classes()
       .iter()
       .fold(arena_bytes(config), |sum, spec| {
-        let stack = usize::from(spec.slots()).saturating_mul(size_of::<Cell<u16>>());
-        sum.saturating_add(stack)
+        sum.saturating_add(usize::from(spec.slots()).saturating_mul(each))
       })
+  }
+
+  /// Makes `slot`, which is one of `class`, a slot that several can read. A slot
+  /// that is not of this pool comes back as it was.
+  #[inline]
+  pub(crate) fn share(&self, slot: Slot, class: SizeClass) -> Result<Share, Slot> {
+    match self.count_of(&slot, class) {
+      Some(count) if count.get() == 0 => {
+        count.set(1);
+        Ok(Share { slot, class })
+      }
+      _ => Err(slot),
+    }
+  }
+
+  /// One more `Share` of the slot of `share`, or `None` if that is not of this
+  /// pool.
+  #[inline]
+  pub(crate) fn share_again(&self, share: &Share) -> Option<Share> {
+    let count = self.count_of(&share.slot, share.class)?;
+    // Not of this pool: `share` would be counted.
+    if count.get() == 0 {
+      return None;
+    }
+    count.set(count.get().saturating_add(1));
+    let Slot { ptr, len, id } = share.slot;
+    Some(Share {
+      slot: Slot { ptr, len, id },
+      class: share.class,
+    })
+  }
+
+  /// Takes `share` back. The last one of its slot is the `Slot` again, with its
+  /// class.
+  #[inline]
+  pub(crate) fn unshare(&self, share: Share) -> Option<(Slot, SizeClass)> {
+    let count = self.count_of(&share.slot, share.class)?;
+    if count.get() == u32::MAX {
+      return None;
+    }
+    let left = count.get().checked_sub(1)?;
+    count.set(left);
+    // CANARY, under `memslab_canary_share` only: one more reader may be left; see
+    // tests/canary.rs.
+    let last = if cfg!(memslab_canary_share) { 1 } else { 0 };
+    (left <= last).then_some((share.slot, share.class))
+  }
+
+  /// The count of `slot`, if it is a slot of `class`'s arena.
+  #[inline]
+  fn count_of(&self, slot: &Slot, class: SizeClass) -> Option<&Cell<u32>> {
+    let id = slot.id.get();
+    if !self.get(class)?.slot_matches(slot.ptr.addr().get(), id) {
+      return None;
+    }
+    self.counts.get(class.index())?.get(usize::from(id))
   }
 
   /// `trim`, on every arena.
@@ -532,6 +655,23 @@ impl Arenas {
   pub(crate) fn arena_align(&self) -> usize {
     self.arena_align
   }
+}
+
+/// A count of zero for each of `slots` slots, or `None` when the allocator
+/// refuses.
+#[inline]
+fn zeroes(slots: u16) -> Option<Vec<Cell<u32>>> {
+  let mut counts = Vec::new();
+  counts.try_reserve_exact(usize::from(slots)).ok()?;
+  for _ in 0..slots {
+    // The capacity is reserved, so no push grows the counts. The guard says so to
+    // the optimizer, which then drops `push`'s growth path.
+    if counts.len() == counts.capacity() {
+      return None;
+    }
+    counts.push(Cell::new(0));
+  }
+  Some(counts)
 }
 
 /// The bytes that the arenas of `config` take, without their guard pages: what

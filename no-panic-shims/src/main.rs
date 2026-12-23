@@ -5,15 +5,16 @@
 //! (main; identical at `7485974`). The `shim!` macro and the `lie` shim are
 //! memspan's; the shims, the checks in `main` and this text are memslab's.
 //!
-//! Each `HeapBufPool`, `HeapLease`, `LocalSlabPool` and `SlabLease` operation
-//! a caller reaches is wrapped below in a `#[no_panic]` shim: once as the
-//! inherent method, and once more through the `BufPool` or `BufLease` method
-//! that forwards to it, where there is one. `PoolConfig::resolve` has one too,
-//! since it reaches the host's page-size query. A shim whose body still holds a panic edge after optimization
-//! refers to a symbol nothing defines, so the release build of this binary
-//! fails to link, and the error names the shim. Every shim takes its arguments
-//! through `black_box`, so the optimizer knows none of them, and every refusal
-//! path stays in the shim.
+//! Each `HeapBufPool`, `HeapLease`, `LocalSlabPool`, `SlabLease` and
+//! `SharedLease` operation a caller reaches is wrapped below in a `#[no_panic]`
+//! shim: once as the inherent method, and once more through the `BufPool` or
+//! `BufLease` method that forwards to it, where there is one.
+//! `PoolConfig::resolve` has one too, since it reaches the host's page-size
+//! query. A shim whose body still holds a panic edge after optimization refers
+//! to a symbol nothing defines, so the release build of this binary fails to
+//! link, and the error names the shim. Every shim takes its arguments through
+//! `black_box`, so the optimizer knows none of them, and every refusal path stays
+//! in the shim.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -29,8 +30,8 @@
 //! One edge is not shimmed: the `Rc::new` that `LocalSlabPool::new` and
 //! `from_resolved` end in, whose allocation failure aborts (design §2.3).
 //! `shim_slab_build` covers everything before it: the arenas, their free
-//! stacks, their lock and their prefault, and their drop. On Linux that is
-//! every system call that maps an arena or gives it back.
+//! stacks and counts, their lock and their prefault, and their drop. On Linux
+//! that is every system call that maps an arena or gives it back.
 //!
 //! In a debug build the attribute is off, because unoptimized code keeps panic
 //! edges the optimizer removes, and the binary only runs the shims. Run as CI
@@ -46,7 +47,7 @@ use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 use memslab::{
   BufLease, BufPool, ClassSpec, DEFAULT_MAX_HEAP_LEN, HeapBufPool, HeapFallback, HeapLease,
   LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ResolvedConfig, ScratchGuard, ScratchSlab,
-  SizeClass, SlabLease, SlotId, VecCacheConfig,
+  SharedLease, SizeClass, SlabLease, SlotId, VecCacheConfig,
 };
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
@@ -462,6 +463,30 @@ shims! {
       Ok(vec) => (true, vec.len()),
       Err(lease) => (false, lease.len()),
     }
+  }
+
+  /// `into_shared`: the slot's first reader, or nothing for a heap lease, which
+  /// drops at once.
+  fn shim_slab_into_shared(lease: SlabLease) -> Option<SharedLease> {
+    lease.into_shared().ok()
+  }
+
+  /// `SharedLease::clone`.
+  fn shim_shared_clone(shared: &SharedLease) -> SharedLease {
+    shared.clone()
+  }
+
+  /// `SharedLease::data`: its length.
+  fn shim_shared_data(shared: &SharedLease) -> usize {
+    shared.data().len()
+  }
+
+  /// A reader's return: its drop. The last one wipes, when its pool asks for that,
+  /// and gives the slot back.
+  fn shim_shared_return(shared: SharedLease) -> usize {
+    let len = shared.data().len();
+    drop(shared);
+    len
   }
 
   /// `data`: its length.
@@ -1377,6 +1402,30 @@ fn call_every_slab_shim(
 
   let (handed_over, data) = shim_slab_into_vec(black_box(slab_lease_of(pool, len, heap)));
   expect("shim_slab_into_vec", handed_over == heap && data == len);
+
+  let shared = shim_slab_into_shared(black_box(slab_lease_of(pool, len, heap)));
+  expect("shim_slab_into_shared", shared.is_some() != heap);
+  if let Some(first) = shared {
+    let last = shim_shared_clone(black_box(&first));
+    expect("shim_shared_clone", last.data() == first.data());
+    expect(
+      "shim_shared_data",
+      shim_shared_data(black_box(&last)) == len,
+    );
+    let free = || {
+      pool
+        .classes()
+        .next()
+        .and_then(|(class, _)| pool.stats(class))
+        .map(|it| it.free())
+    };
+    let before = free();
+    for (reader, back) in [(first, 0), (last, 1)] {
+      let returned = shim_shared_return(black_box(reader));
+      let after = before.map(|free| free + back);
+      expect("shim_shared_return", returned == len && free() == after);
+    }
+  }
 
   calls
 }
