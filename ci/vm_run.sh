@@ -38,6 +38,7 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
+ifconfig lo up
 uname -a
 cd /tmp
 failed=0
