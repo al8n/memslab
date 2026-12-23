@@ -16,11 +16,18 @@ publish = false
 
 # io_uring exists on Linux only. Elsewhere the crate is empty, and needs nothing.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "io_uring", "mm", "thread"] }
+memslab = { version = "0.0.0", path = "..", default-features = false, features = ["std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "io_uring", "mm", "process", "thread"] }
+# The clock alone. rustix reads it through a function that is not inlined, and so
+# no proof that a ring cannot panic would see through it.
+libc = { version = "0.2", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["event", "net", "system"] }
+
+[dev-dependencies]
+proptest = "1"
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -39,6 +46,17 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # the submission queue is stored without release. Unset in every shipped
   # build.
   'cfg(memslab_uring_canary_tail)',
+  # The other test-only defects, each for the gate that has to report it: an
+  # operation ends with the answer to its cancel, a cancelled operation goes on,
+  # a descriptor closes while an entry names it, and a drop frees what the kernel
+  # still uses.
+  'cfg(memslab_uring_canary_slot)',
+  'cfg(memslab_uring_canary_go_on)',
+  'cfg(memslab_uring_canary_close)',
+  'cfg(memslab_uring_canary_drop)',
+  # The tests of the paths that leak on purpose, which CI runs in a step of their
+  # own, with leak checks off.
+  'cfg(memslab_leak_tests)',
   # MemorySanitizer runs the tests. It cannot see what a system call writes, so
   # the ones over the real kernel are left out.
   'cfg(memslab_msan)',

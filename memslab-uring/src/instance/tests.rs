@@ -21,7 +21,7 @@ fn drive<K: Kernel>(ring: &mut Instance<K>, entries: u64) {
     }
     let waiting = (pushed - read) as u32;
     // SAFETY: the entries name no memory.
-    let taken = unsafe { ring.enter(waiting, IoringEnterFlags::GETEVENTS, None) };
+    let taken = unsafe { ring.enter(waiting, waiting, IoringEnterFlags::GETEVENTS, None) };
     assert_eq!(taken, Ok(waiting));
     while let Some(completion) = ring.completions().pop() {
       assert_eq!((completion.user_data(), completion.result()), (read, 0));

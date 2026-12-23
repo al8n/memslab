@@ -19,36 +19,28 @@
 )]
 #![deny(missing_docs)]
 
-mod error;
-
-// Nothing public drives an instance yet. The unit tests do.
-#[cfg_attr(
-  not(test),
-  expect(dead_code, reason = "the ring that uses it comes next")
-)]
+mod config;
 mod entry;
+mod error;
+mod list;
+mod ops;
+mod ring;
+mod sockets;
+mod table;
+
+// A capsule: the ring's own logic, which vouches for what each entry names.
+#[allow(unsafe_code)]
+mod driver;
 
 // A capsule: it declares the system calls, some of which are unsafe to make.
-#[cfg_attr(
-  not(test),
-  expect(dead_code, reason = "the ring that uses it comes next")
-)]
 #[allow(unsafe_code)]
 mod kernel;
 
 // A capsule: the setup, which finds the queues in the shared memory.
-#[cfg_attr(
-  not(test),
-  expect(dead_code, reason = "the ring that uses it comes next")
-)]
 #[allow(unsafe_code)]
 mod instance;
 
 // A capsule: the shared memory of the two queues.
-#[cfg_attr(
-  not(test),
-  expect(dead_code, reason = "the ring that uses it comes next")
-)]
 #[allow(unsafe_code)]
 mod queue;
 
@@ -56,5 +48,18 @@ mod queue;
 #[allow(unsafe_code)]
 mod conformance;
 
-pub use error::{Need, SetupError, Step, SystemRefused};
+pub use config::{ResolvedRing, RingConfig};
+pub use error::{
+  DescriptorLimit, Need, OutOfMemory, Refused, RingConfigError, SetupError, Step, SubmitError,
+  SystemRefused, TooManyCompletions, TurnError, UnknownSocket,
+};
+/// Runs a ring over the simulated kernel through what `bytes` say. For the fuzz
+/// target.
+#[cfg(memslab_uring_sim)]
+#[doc(hidden)]
+pub fn __run_model(bytes: &[u8]) {
+  driver::model::run(bytes);
+}
+
+pub use ring::{Event, OpId, Ring, RingStats, Socket, Unfinished, Wait, Waker};
 pub use rustix::io::Errno;

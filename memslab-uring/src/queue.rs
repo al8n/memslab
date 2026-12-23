@@ -104,6 +104,7 @@ impl Submissions {
   /// `len` is a power of two. For as long as the queue is used, that many
   /// entries lie at `entries`. The kernel only reads them, and only those
   /// between the head and the tail.
+  #[inline]
   pub(crate) unsafe fn new(parts: SubmissionParts) -> Self {
     Self {
       head: parts.head,
@@ -259,6 +260,7 @@ impl Completions {
   /// `len` is a power of two. For as long as the queue is used, that many
   /// entries lie at `entries`. The kernel writes them, and only those that are
   /// not between the head and the tail.
+  #[inline]
   pub(crate) unsafe fn new(parts: CompletionParts) -> Self {
     // Nobody else stores the head, so what it holds is what this side read.
     let read = parts.head.load(Ordering::Relaxed);
@@ -308,6 +310,21 @@ impl Completions {
     // The release makes this side's reads of the entries happen before the
     // kernel writes over them.
     self.head.store(self.read, Ordering::Release);
+  }
+
+  /// The numbers of the completions that wait to be read.
+  #[cfg(any(test, memslab_uring_sim))]
+  pub(crate) fn numbers(&self) -> Vec<u64> {
+    let index = |place: u32| (place & self.len.wrapping_sub(1)) as usize;
+    (0..self.waiting())
+      .map(|behind| {
+        // SAFETY: the index is below `len`.
+        let place = unsafe { self.entries.add(index(self.read.wrapping_add(behind))) };
+        // SAFETY: as in `pop`: the entry lies before a tail that was loaded with
+        // acquire, and behind the head.
+        unsafe { place.read() }.user_data
+      })
+      .collect()
   }
 
   /// How many completions the kernel has thrown away: it could neither post

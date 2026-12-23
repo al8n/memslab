@@ -21,6 +21,7 @@ pub(crate) mod linux;
 // A capsule, of the tests alone: a kernel in user space, over the same shared
 // memory.
 #[cfg(any(test, memslab_uring_sim))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(unsafe_code)]
 pub(crate) mod sim;
 
@@ -96,4 +97,19 @@ pub(crate) trait Kernel: Clone {
 
   /// `sched_getaffinity(2)`: the processors that the calling thread may use.
   fn affinity(&self) -> Result<CpuSet, Errno>;
+
+  /// `getrlimit(2)`: how many descriptors this process may have open, or `None`
+  /// for any number.
+  fn descriptor_limit(&self) -> Option<u64>;
+
+  /// `eventfd(2)`: a new counter at zero. It is ready to be read once somebody
+  /// has added to it, and no call on it waits.
+  fn counter(&self) -> Result<Self::Fd, Errno>;
+
+  /// `read(2)` of a counter: what it holds, and it is back at zero.
+  fn take(&self, counter: &Self::Fd) -> Result<u64, Errno>;
+
+  /// `clock_gettime(2)`: the nanoseconds since some moment in the past. They
+  /// never go back.
+  fn now(&self) -> u64;
 }

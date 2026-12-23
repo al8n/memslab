@@ -9,8 +9,8 @@ use std::os::fd::RawFd;
 use rustix::{
   event::PollFlags,
   io_uring::{
-    IoringAsyncCancelFlags, IoringOp, addr_or_splice_off_in_union, io_uring_sqe,
-    io_uring_user_data, op_flags_union,
+    IoringAsyncCancelFlags, IoringOp, addr_or_splice_off_in_union, io_uring_ptr, io_uring_sqe,
+    io_uring_user_data, len_union, op_flags_union,
   },
 };
 
@@ -76,8 +76,22 @@ pub(crate) fn cancel_all(user_data: u64) -> io_uring_sqe {
 }
 
 /// Does nothing, and completes at once.
-#[cfg(any(test, memslab_uring_sim))]
 #[inline]
 pub(crate) fn nop(user_data: u64) -> io_uring_sqe {
   blank(IoringOp::Nop, user_data)
+}
+
+/// Reads what the socket `fd` has, at the most `len` bytes, to `into`. It waits
+/// until there is something. Completes with the number of bytes, or with 0 at
+/// the end of the stream.
+#[inline]
+pub(crate) fn receive(fd: RawFd, into: *mut u8, len: u32, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    fd,
+    addr_or_splice_off_in: addr_or_splice_off_in_union {
+      addr: io_uring_ptr::new(into.cast()),
+    },
+    len: len_union { len },
+    ..blank(IoringOp::Recv, user_data)
+  }
 }
