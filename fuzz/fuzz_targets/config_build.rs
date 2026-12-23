@@ -56,16 +56,17 @@ fn refusal(refused: BuildError) -> Refusal {
   }
 }
 
-/// The bytes of the arenas of `resolved`, and of their free stacks.
-fn arenas_and_stacks(resolved: &ResolvedConfig) -> (u128, u128) {
+/// The bytes of the arenas of `resolved`, and of what goes with their slots: for each
+/// its place in a free stack, two bytes, and the count of its readers, four.
+fn arenas_and_places(resolved: &ResolvedConfig) -> (u128, u128) {
   let align = resolved.arena_align() as u128;
   resolved
     .classes()
     .iter()
-    .fold((0, 0), |(arenas, stacks), spec| {
+    .fold((0, 0), |(arenas, places), spec| {
       let slots = u128::from(spec.slots());
       let arena = (u128::from(spec.slot_size()) * slots).div_ceil(align) * align;
-      (arenas + arena, stacks + slots * 2)
+      (arenas + arena, places + slots * (2 + 4))
     })
 }
 
@@ -140,11 +141,11 @@ fuzz_target!(|bytes: &[u8]| {
   let Ok(resolved) = resolved else {
     return;
   };
-  let (total, stacks) = arenas_and_stacks(&resolved);
-  let (default_total, default_stacks) = arenas_and_stacks(&default);
+  let (total, places) = arenas_and_places(&resolved);
+  let (default_total, default_places) = arenas_and_places(&default);
   assert_eq!(
-    resolved.footprint() as u128 - total - stacks,
-    default.footprint() as u128 - default_total - default_stacks,
+    resolved.footprint() as u128 - total - places,
+    default.footprint() as u128 - default_total - default_places,
     "what a pool takes besides does not depend on its configuration"
   );
   if total > MAX_ARENA_BYTES {
