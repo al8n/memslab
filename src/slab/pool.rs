@@ -137,6 +137,13 @@ impl LocalSlabPool {
   /// memory back, and arenas that are
   /// [locked into memory](PoolConfig::with_lock) do not. Otherwise this does
   /// nothing, and returns zeroes.
+  ///
+  /// Do not trim a pool whose arenas are registered with the kernel, as
+  /// io_uring's registered buffers are. A registration holds the pages that it
+  /// found. A trimmed slot gets others, and the kernel goes on using the old
+  /// ones, so the two sides no longer see the same bytes. Nothing in this crate
+  /// registers an arena. A slot that is only lent to the kernel is not free,
+  /// and is never trimmed.
   #[inline]
   pub fn trim(&self, keep: u16) -> Trimmed {
     self.0.trim(keep)
