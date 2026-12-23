@@ -1181,6 +1181,39 @@ fn a_send_gives_its_bytes_back() {
   }
 }
 
+/// Each socket gets a reader of the one message. Its slot goes back to the pool with
+/// the last of them, and not before.
+#[test]
+fn one_message_goes_to_many() {
+  let (sim, pool) = (Sim::new(Release::V6_18), pool());
+  let mut ring = ring_on(&sim, &pool);
+  let (class, _) = pool.classes().next().unwrap();
+  let mut lease = pool.checkout_slot(class).unwrap();
+  lease.extend_from_slice(b"news").unwrap();
+  let news = lease.into_shared().unwrap();
+  let mut fars = Vec::new();
+  for token in 0..4 {
+    let (socket, far) = adopt(&sim, &mut ring);
+    send(&mut ring, socket, news.clone(), token);
+    fars.push(far);
+  }
+  let place = news.data().as_ptr();
+  drop(news);
+  turn(&mut ring);
+  let before = free(&pool);
+  for _ in 0..4 {
+    assert_eq!(free(&pool), before);
+    match sent(&mut ring) {
+      TxBuf::Shared(reader) => assert_eq!(reader.data().as_ptr(), place),
+      other => panic!("not a reader: {other:?}"),
+    }
+  }
+  assert_eq!(free(&pool), before + 1);
+  for far in &fars {
+    assert_eq!(sim.read(far, 9), b"news");
+  }
+}
+
 /// A socket takes 6,000 bytes. The ring goes on with the rest when the peer has
 /// read some, and says so once.
 #[test]
@@ -1599,7 +1632,7 @@ mod leak {
     assert_eq!(sim.finish_orphans(), 3);
   }
 
-  /// The kernel reads the bytes of two sends after the ring has gone.
+  /// The kernel reads the bytes of three sends after the ring has gone.
   #[test]
   fn leak_the_bytes_that_the_kernel_reads() {
     let (sim, pool) = (Sim::new(Release::V6_1), pool());
@@ -1607,8 +1640,15 @@ mod leak {
     let (class, _) = pool.classes().next().unwrap();
     let mut lease = pool.checkout_slot(class).unwrap();
     lease.extend_from_slice(b"some bytes").unwrap();
+    let mut other = pool.checkout_slot(class).unwrap();
+    other.extend_from_slice(b"for many").unwrap();
+    let sends = [
+      TxBuf::from(lease),
+      TxBuf::from(vec![7; 100]),
+      TxBuf::from(other.into_shared().unwrap()),
+    ];
     let mut fars = Vec::new();
-    for (token, bytes) in (1..).zip([TxBuf::from(lease), TxBuf::from(vec![7; 100])]) {
+    for (token, bytes) in (1..).zip(sends) {
       let (socket, far) = adopt(&sim, &mut ring);
       sim.fill(ring.descriptor(socket).unwrap());
       send(&mut ring, socket, bytes, token);
@@ -1617,10 +1657,10 @@ mod leak {
     turn(&mut ring);
     sim.rule(|rules| rules.no_cancel = true);
     // The sends, and the ring's own poll.
-    assert_eq!(ring.finish(Duration::ZERO), 3);
+    assert_eq!(ring.finish(Duration::ZERO), 4);
     drop(ring);
     drop(pool);
-    assert_eq!(sim.finish_orphans(), 3);
+    assert_eq!(sim.finish_orphans(), 4);
   }
 
   /// A ring for which bytes and a connection have come, and the other ends of its

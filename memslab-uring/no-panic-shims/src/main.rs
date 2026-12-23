@@ -131,8 +131,8 @@ shims! {
     ring.connect(socket, to, token).ok()
   }
 
-  /// A send, or a refusal whose bytes are dropped here: a lease, a vector, or a
-  /// buffer that was received.
+  /// A send, or a refusal whose bytes are dropped here: a lease or a reader of a
+  /// shared one, a vector, or a buffer that was received.
   fn shim_send(ring: &mut Ring, socket: Socket, bytes: TxBuf, token: u64) -> Option<OpId> {
     ring.send(socket, bytes, token).ok()
   }
@@ -409,6 +409,17 @@ fn call_every_sending_shim(tally: &mut Tally, pool: &LocalSlabPool) {
   );
   tally.expect("turn, sent", shim_turn(&mut ring, Wait::forever()));
   tally.expect("next event, sent", shim_next_event(&mut ring) == 5);
+
+  let mut lease = pool.checkout_slot(class).expect("a slot");
+  lease.extend_from_slice(b"for many").expect("room for them");
+  let message = lease.into_shared().expect("a lease of a slot");
+  let reader = black_box(TxBuf::from(message.clone()));
+  tally.expect("tx data, shared", shim_tx_data(&reader) == 8);
+  let send = shim_send(&mut ring, socket, reader, 8);
+  tally.expect("send, shared", send.is_some());
+  tally.expect("turn, sent", shim_turn(&mut ring, Wait::forever()));
+  let reader = shim_sent(&mut ring);
+  tally.expect("sent, shared", matches!(reader, Some(TxBuf::Shared(_))));
 
   tally.expect("recv", shim_recv(&mut ring, socket, class, 5).is_some());
   write(&peer, b"back").expect("room for them");

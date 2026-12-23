@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use memslab::{ClassSpec, HeapFallback, PoolConfig, SizeClass};
+use memslab::{ClassSpec, HeapFallback, PoolConfig, SharedLease, SizeClass};
 
 use super::*;
 use crate::{
@@ -19,7 +19,8 @@ use crate::{
   ring::RxBuf,
 };
 
-/// The slots of the pool, which the receives and the reads share.
+/// The slots of the pool, which the receives, the reads and some sends have
+/// together.
 const SLOTS: u16 = 6;
 
 /// An operation that has not had its last event.
@@ -29,8 +30,8 @@ struct Expected {
   work: Work,
   /// The number of its socket in [`Model::sockets`], unless it has none.
   socket: Option<usize>,
-  /// Whether it sends a buffer that has come in.
-  forwards: bool,
+  /// Where the bytes start that it sends, if they lie in a slot of the pool.
+  sends: Option<usize>,
   cancelled: bool,
 }
 
@@ -97,6 +98,8 @@ struct Model {
   sockets: Vec<ModelSocket>,
   /// The buffers that were received, and not given back.
   held: VecDeque<SlabLease>,
+  /// What several sends can share, while there are to be more of them.
+  shared: VecDeque<SharedLease>,
   counter: Arc<SimFd>,
   /// Whether there was a wake that the ring has not reported.
   woken: bool,
@@ -169,6 +172,7 @@ pub(crate) fn run(bytes: &[u8]) {
     dead: Vec::new(),
     sockets: Vec::new(),
     held: VecDeque::new(),
+    shared: VecDeque::new(),
     woken: false,
     next_token: 0,
     next_byte: 0,
@@ -297,7 +301,7 @@ impl Model {
     let open = socket.is_none_or(|socket| self.sockets[socket].state == ModelState::Open);
     let mut room = self.live.len() < self.sizes.ops() as usize;
     let mut expected = SubmitError::Full;
-    let mut forwards = false;
+    let mut sends = None;
     let answer = match (work, key) {
       (Work::Recv { group }, Some(key)) => {
         if open && self.has(socket.unwrap(), work) {
@@ -324,7 +328,8 @@ impl Model {
         }
         let bytes = self.something_to_send(which);
         let len = bytes.data().len();
-        forwards = matches!(bytes, TxBuf::Received(_));
+        let in_a_slot = matches!(bytes, TxBuf::Received(_) | TxBuf::Shared(_));
+        sends = in_a_slot.then(|| bytes.data().as_ptr().addr());
         self.ring.send(key, bytes, token).map_err(|(error, bytes)| {
           assert_eq!(bytes.data().len(), len, "the bytes come back");
           self.give_back(bytes);
@@ -356,7 +361,7 @@ impl Model {
           key,
           work,
           socket,
-          forwards,
+          sends,
           cancelled: false,
         };
         self.live.insert(token, expected);
@@ -369,16 +374,37 @@ impl Model {
     }
   }
 
-  /// A buffer that has come in, if there is one, or new bytes: now and then more
-  /// than a socket holds.
+  /// A buffer that has come in, if there is one, or something that other sends share,
+  /// or new bytes: now and then more than a socket holds.
   fn something_to_send(&mut self, which: usize) -> TxBuf {
-    if which % 4 == 1
+    let (kind, which) = (which % 4, which / 4);
+    if kind == 1
       && let Some(lease) = self.held.pop_front()
     {
       return TxBuf::Received(RxBuf::new(lease, 0));
     }
-    let len = [3, 0, 7000, 500][which / 4 % 4];
+    if kind == 2
+      && let Some(reader) = self.something_shared(which)
+    {
+      return reader.into();
+    }
+    let len = [3, 0, 7000, 500][which % 4];
     self.new_bytes(len).into()
+  }
+
+  /// One more reader of what others send too, or the first one of something new, if
+  /// the pool has a slot for that.
+  fn something_shared(&mut self, which: usize) -> Option<SharedLease> {
+    if which.is_multiple_of(4) || self.shared.is_empty() {
+      let mut lease = self.pool.checkout_slot(self.class)?;
+      lease.extend_from_slice(&self.new_bytes(500)).unwrap();
+      self.shared.push_back(lease.into_shared().unwrap());
+      if self.shared.len() > 2 {
+        self.shared.pop_front();
+      }
+      return self.shared.back().cloned();
+    }
+    Some(self.shared[which / 4 % self.shared.len()].clone())
   }
 
   fn new_bytes(&mut self, len: usize) -> Vec<u8> {
@@ -389,7 +415,8 @@ impl Model {
     core::iter::repeat_with(next).take(len).collect()
   }
 
-  /// What was to be sent comes back. A buffer that has come in goes to the kernel.
+  /// What was to be sent comes back. A buffer that has come in goes to the kernel,
+  /// and the pool gets a slot that nobody else reads.
   fn give_back(&mut self, bytes: TxBuf) {
     if let TxBuf::Received(buf) = bytes {
       self.ring.recycle(buf.into_lease());
@@ -768,8 +795,11 @@ impl Model {
     );
     let (lent, doubtful) = self.ring.buffers();
     let reads = self.live.values().filter(|it| it.work == Work::Read);
-    let forwarded = self.live.values().filter(|it| it.forwards);
-    let taken = self.held.len() + reads.count() + forwarded.count() + (lent + doubtful) as usize;
+    // However many send the bytes of a slot, it is one slot.
+    let shared = self.shared.iter().map(|it| it.data().as_ptr().addr());
+    let sent = self.live.values().filter_map(|it| it.sends);
+    let sent: BTreeSet<usize> = sent.chain(shared).collect();
+    let taken = self.held.len() + reads.count() + sent.len() + (lent + doubtful) as usize;
     assert_eq!(taken + self.free(), usize::from(SLOTS), "a slot is missing");
   }
 
@@ -782,6 +812,7 @@ impl Model {
   /// read.
   fn drain(&mut self) {
     self.held.clear();
+    self.shared.clear();
     for expected in self.live.values_mut() {
       if expected.work == Work::Read {
         expected.cancelled = true;

@@ -271,6 +271,43 @@ fn sending_allocates_nothing() {
   assert_eq!(COUNT.get(), before);
 }
 
+/// One message for eight connections: no copy of it, and no block for its readers.
+#[test]
+fn one_message_to_many_allocates_nothing() {
+  let pool = pool(4);
+  let (class, _) = pool.classes().next().unwrap();
+  let config = RingConfig::new(8, 8).with_rx(1);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let ends: Vec<_> = (0..8)
+    .map(|_| {
+      let (near, far) = stream();
+      (ring.adopt(near).unwrap(), far)
+    })
+    .collect();
+  let mut got = [0; 4096];
+
+  let before = COUNT.get();
+  for round in 0..100 {
+    let mut lease = pool.checkout_slot(class).unwrap();
+    lease.extend_from_slice(&[round; 3000]).unwrap();
+    let message = lease.into_shared().unwrap();
+    for (socket, _) in &ends {
+      ring.send(*socket, message.clone(), 0).unwrap();
+    }
+    drop(message);
+    for _ in &ends {
+      let sent = next(&mut ring);
+      assert!(matches!(sent, Event::Sent { sent: 3000, .. }));
+    }
+    for (_, far) in &ends {
+      assert_eq!(read(far, &mut got[..]), Ok(3000));
+      assert_eq!(got[..3000], [round; 3000]);
+    }
+  }
+  ring.finish(Duration::from_secs(1)).unwrap();
+  assert_eq!(COUNT.get(), before);
+}
+
 /// Accepts that bring a connection, and one that is cancelled.
 #[test]
 fn accepting_allocates_nothing() {

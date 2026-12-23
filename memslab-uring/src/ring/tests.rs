@@ -415,6 +415,53 @@ fn everything_comes_back() {
   assert_eq!(pool.stats(class).unwrap().free(), 8);
 }
 
+/// One message goes to eight connections at once, in more than one entry each, while
+/// this side reads it too.
+#[test]
+fn one_message_goes_to_many() {
+  const LEN: usize = 1_000_000;
+  let config = PoolConfig::new().with_classes(&[ClassSpec::at_least(LEN as u32, 2)]);
+  let pool = LocalSlabPool::new(config).unwrap();
+  let class = class(&pool);
+  let mut lease = pool.checkout_slot(class).unwrap();
+  let bytes: Vec<u8> = (0..LEN).map(|at| byte(1, at)).collect();
+  lease.extend_from_slice(&bytes).unwrap();
+  let message = lease.into_shared().unwrap();
+
+  let mut ring = Ring::new(&RingConfig::new(8, 8).with_rx(1), &pool).unwrap();
+  let mut fars = Vec::new();
+  for token in 0..8 {
+    let (near, mut far) = UnixStream::pair().unwrap();
+    let socket = ring.adopt(near.into()).unwrap();
+    ring.send(socket, message.clone(), token).unwrap();
+    fars.push(thread::spawn(move || {
+      let mut got = vec![0; LEN];
+      far.read_exact(&mut got).unwrap();
+      got
+    }));
+  }
+  for _ in 0..8 {
+    let Event::Sent {
+      sent: LEN,
+      failed: None,
+      bytes: Some(TxBuf::Shared(reader)),
+      ..
+    } = next(&mut ring)
+    else {
+      panic!("not a reader of the message");
+    };
+    assert_eq!(reader.data().as_ptr(), message.data().as_ptr());
+    assert!(message.data() == bytes);
+  }
+  for far in fars {
+    assert!(far.join().unwrap() == bytes);
+  }
+  ring.finish(SECOND).unwrap();
+  assert_eq!(pool.stats(class).unwrap().free(), 1);
+  drop(message);
+  assert_eq!(pool.stats(class).unwrap().free(), 2);
+}
+
 /// A send gives its bytes back, unless they lie in a buffer that has come in. A
 /// refusal gives everything back.
 #[test]
