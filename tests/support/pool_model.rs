@@ -1,8 +1,8 @@
-//! The slab pool's reference model (design §2.5): one LIFO free stack per
-//! class, which starts `[slots - 1, ..., 1, 0]`; the fallback table, with
+//! The slab pool's reference model: one LIFO free stack per class, which starts
+//! `[slots - 1, ..., 1, 0]`; the fallback table of `LocalSlabPool`, with
 //! `Oversize`'s limit as the pool's ceiling; the fallback counters; the trim,
-//! page by page; and §6.1's P11 peak, checked at each pop. Plain Rust, with no
-//! proptest, so `fuzz/` includes it too.
+//! page by page; and that slots are touched one after another, which is checked
+//! at each pop. Plain Rust, with no proptest, so `fuzz/` includes it too.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -29,7 +29,7 @@ struct Class {
   size: usize,
   /// The free ids; the top is the end.
   free: Vec<u16>,
-  /// The ids `0..peak` have been popped at least once (§6.1's P11).
+  /// The ids `0..peak` have been popped at least once, and no other.
   peak: u16,
 }
 
@@ -67,7 +67,7 @@ impl PoolModel {
   }
 
   /// `checkout(min_len)`: the smallest class that holds it, or, above every
-  /// class, the oversize row of §2.5's table.
+  /// class, the table's row for an oversize request.
   pub fn checkout(&mut self, min_len: usize) -> Expect {
     if let Some(class) = self.classes.iter().position(|class| min_len <= class.size) {
       return self.checkout_class(class);
@@ -88,7 +88,7 @@ impl PoolModel {
     Expect::Heap { cap: min_len }
   }
 
-  /// `checkout_class(class)`: a pop, or the exhaustion row of §2.5's table.
+  /// `checkout_class(class)`: a pop, or the table's row for an empty class.
   pub fn checkout_class(&mut self, class: usize) -> Expect {
     let falls_back = matches!(self.fallback, HeapFallback::OversizeAndExhausted);
     let max_heap_len = self.max_heap_len;
@@ -97,11 +97,11 @@ impl PoolModel {
     };
     let size = model.size;
     if let Some(id) = model.free.pop() {
-      // §6.1's P11: an id popped for the first time is the next one up.
+      // An id that is popped for the first time is the next one up.
       if id >= model.peak {
         assert_eq!(
           id, model.peak,
-          "P11: class {class} first popped slot {id} out of order"
+          "class {class} first popped slot {id} out of order"
         );
         model.peak = model.peak.saturating_add(1);
       }

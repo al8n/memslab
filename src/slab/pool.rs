@@ -1,8 +1,8 @@
-//! [`LocalSlabPool`] and [`ClassStats`] (design §2.5): the pool over the lease
-//! capsule, and its fallback policy. Safe code.
+//! [`LocalSlabPool`] and [`ClassStats`]: the pool over the lease capsule, and its
+//! fallback policy. Safe code.
 //!
 //! The hot paths make one class lookup each. A miss goes to a cold handler,
-//! which applies the policy of §2.5. A handler returns a heap buffer's parts,
+//! which applies the policy below. A handler returns a heap buffer's parts,
 //! never a lease: the lease capsule builds every lease, so the hot path and
 //! the cold one join on scalars, not through memory.
 //!

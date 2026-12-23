@@ -1,7 +1,7 @@
-//! The slab pool's targeted cases (design §6.2), for miri above all: adjacent
-//! leases, a lease that outlives its pool, overlapping compaction, the
-//! refused fills, the heap hand-over, relocation across backings, the wipe,
-//! the commit predicate's case end to end, and a `fill_with` closure that re-enters the pool.
+//! The slab pool's targeted cases, for miri above all: adjacent leases, a lease
+//! that outlives its pool, overlapping compaction, the refused fills, the heap
+//! hand-over, relocation across backings, the wipe, the commit predicate's case
+//! end to end, and a `fill_with` closure that re-enters the pool.
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 use std::slice;
@@ -135,8 +135,8 @@ fn the_wipe_zeroes_what_the_last_tenant_committed() {
   assert_eq!(seen, [0; 12]);
 }
 
-/// §6.2's commit-predicate case, end to end. A full lease's spare starts at its live
-/// neighbour's first byte, so a start-only test would commit the neighbour's
+/// The commit predicate's case, end to end. A full lease's spare starts at its
+/// live neighbour's first byte, so a start-only test would commit the neighbour's
 /// bytes as this lease's. This kills the pair: `commit_ok`'s length bound
 /// together with `fill_with`'s capacity re-check. `commit_ok`'s unit
 /// tests in `src/traits/tests.rs` hold the bound alone.

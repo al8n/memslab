@@ -1,15 +1,15 @@
-//! The forget binary (design §6.2, §3.6). Every test here leaks by design and
-//! is named `leak_*`. `test = false` keeps this binary out of every `--tests`
-//! run, and each tool runs it in a step of its own, with its leak checks off.
+//! The forget binary. Every test here leaks by design and is named `leak_*`.
+//! `test = false` keeps this binary out of every `--tests` run, and each tool
+//! runs it in a step of its own, with its leak checks off.
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 use std::{mem, ptr, slice};
 
 use memslab::{LocalSlabPool, PoolConfig};
 
-/// A forgotten lease's `Rc` keeps `PoolInner` and its arenas allocated
-/// (§3.6), so its slot stays readable and writable after every pool handle
-/// is gone. A use-after-free here is the defect v2 must never meet.
+/// A forgotten lease's `Rc` keeps the pool's arenas allocated, so its slot stays
+/// readable and writable after every pool handle is gone. A kernel that was lent
+/// the slot, and never gave it back, may still write to it.
 #[test]
 fn leak_forgotten_lease_keeps_its_arena() {
   let pool = LocalSlabPool::new(PoolConfig::new()).expect("the default pool builds");

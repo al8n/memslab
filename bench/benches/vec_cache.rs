@@ -1,5 +1,5 @@
-//! [`LocalVecCache`] benchmark: `take`/`recycle` (with and without wipe)
-//! and V8's two-in-flight cycle against a `Vec::with_capacity` per call.
+//! [`LocalVecCache`] benchmark: `take`/`recycle` (with and without wipe), and a
+//! cycle in which two are out at a time, against a `Vec::with_capacity` per call.
 
 use std::{collections::VecDeque, hint::black_box};
 

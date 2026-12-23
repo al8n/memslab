@@ -4,8 +4,8 @@
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Each of its `unsafe` operations sits
-//! in a block of its own:
+//! This module is a capsule. Each of its `unsafe` operations sits in a block of
+//! its own:
 //! - U1: `alloc(wanted)`, in `Memory::new`;
 //! - U2: `dealloc(base, extent)`, in `Memory::release`;
 //! - U16, in the unit tests and under miri only: the write of zeroes that
@@ -13,7 +13,7 @@
 //! - U12, under `--cfg memslab_asan_poison` only: the call into `sanitize.rs`
 //!   that poisons a new arena.
 //!
-//! Every field that these proofs read is private to this module (§4, rule 1).
+//! Every field that these proofs read is private to this module.
 //! `Memory` keeps the promises of `slab.rs`.
 //!
 //! # What it cannot do
@@ -39,7 +39,7 @@ pub(super) const TRIMS: bool = cfg!(all(any(miri, test), not(memslab_asan_poison
 /// One arena's memory: `len()` bytes at `base()`.
 pub(super) struct Memory {
   /// The allocation's start, held raw and never as a `Box` or a `Vec`, whose
-  /// moves would assert uniqueness over every slot (§3.1).
+  /// moves would assert uniqueness over every slot.
   base: NonNull<u8>,
   /// The allocation's layout, which it is freed with.
   extent: Layout,

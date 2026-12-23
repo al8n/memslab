@@ -28,7 +28,7 @@
 //!   build to fail to link naming it.
 //!
 //! One edge is not shimmed: the `Rc::new` that `LocalSlabPool::new` and
-//! `from_resolved` end in, whose allocation failure aborts (design §2.3).
+//! `from_resolved` end in, whose allocation failure aborts.
 //! `shim_slab_build` covers everything before it: the arenas, their free
 //! stacks and counts, their lock and their prefault, and their drop. On Linux
 //! that is every system call that maps an arena or gives it back.

@@ -606,8 +606,8 @@ fn a_share_of_another_pool_is_none_of_this_one() {
   }
 }
 
-/// U2's leak branch (§3.3): an arena dropped while one of its `Slot`s is out is
-/// not freed, so the slot stays allocated. It leaks by design.
+/// U2's leak branch: an arena dropped while one of its `Slot`s is out is not
+/// freed, so the slot stays allocated. It leaks by design.
 #[cfg(memslab_leak_tests)]
 #[test]
 fn leak_arena_with_a_slot_out_is_not_freed() {
@@ -615,8 +615,8 @@ fn leak_arena_with_a_slot_out_is_not_freed() {
   let slot = a.pop().unwrap();
   let start = slot.ptr();
   drop(a);
-  // SAFETY: `Drop` left the arena allocated, because a `Slot` was out (§3.3),
-  // and `[start, start + 4096)` is that slot, which nothing else refers to.
+  // SAFETY: `Drop` left the arena allocated, because a `Slot` was out, and
+  // `[start, start + 4096)` is that slot, which nothing else refers to.
   unsafe { start.as_ptr().write_bytes(0x5A, 4096) };
   // SAFETY: as above, and the line above initialized the slot.
   let read = unsafe { core::slice::from_raw_parts(start.as_ptr(), 4096) };

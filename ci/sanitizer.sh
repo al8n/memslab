@@ -2,13 +2,13 @@
 # Adapted from al8n/memspan, `ci/sanitizer.sh` at `e793502` (main; the file is
 # byte-identical at `8e9275f`). memslab changed:
 #
-# - The ThreadSanitizer run is gone: memslab v1 has no threads.
+# - The ThreadSanitizer run is gone: a pool has no threads.
 # - Every run tees its log to `ci/require_tests.sh`, which fails a test binary
 #   that ran no test.
 # - The AddressSanitizer run keeps leak detection on, and sets only
 #   `detect_odr_violation=0`. The separate LeakSanitizer run stays.
 # - The AddressSanitizer runs set `--cfg memslab_asan_poison`, so free slab
-#   slots are poisoned, and an access to one is reported (design §4, U12), and
+#   slots are poisoned, and an access to one is reported (U12), and
 #   so is the guard page behind a mapped arena. LeakSanitizer cannot take the
 #   cfg: it lacks the ASan runtime.
 # - AddressSanitizer runs twice: over mapped arenas, which the pool has on

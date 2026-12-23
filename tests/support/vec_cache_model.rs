@@ -71,7 +71,7 @@ impl VecCacheModel {
     }
   }
 
-  /// Applies `op` and verifies V1–V4.
+  /// Applies `op`, and holds what it gives against the model.
   pub fn apply(&mut self, op: &VecCacheOp) -> Result<(), String> {
     match *op {
       VecCacheOp::Take => self.run_take()?,
@@ -122,11 +122,11 @@ impl VecCacheModel {
     match (self.cache.take(), expected_addr) {
       (Some(v), Some(addr)) => {
         if !v.is_empty() {
-          return Err(format!("V2 violated: taken vec has len {}", v.len()));
+          return Err(format!("a vec comes with {} bytes in it", v.len()));
         }
         if v.capacity() < self.config.capacity() || v.capacity() > self.accept_max {
           return Err(format!(
-            "V2 violated: capacity {} outside [{}, {}]",
+            "a vec comes with a capacity of {}, outside of [{}, {}]",
             v.capacity(),
             self.config.capacity(),
             self.accept_max
@@ -134,7 +134,7 @@ impl VecCacheModel {
         }
         if v.as_ptr().addr() != addr {
           return Err(format!(
-            "V1 violated: LIFO expected addr {addr:#x}, got {:#x}",
+            "not the vec that came back last: expected {addr:#x}, got {:#x}",
             v.as_ptr().addr()
           ));
         }
@@ -207,7 +207,7 @@ impl VecCacheModel {
     let got = self.cache.recycle(v);
     if got != expected {
       return Err(format!(
-        "V3 violated: recycle got {got:?}, expected {expected:?} (cap={cap}, range=[{}, {}], stack={}/{})",
+        "recycle gave {got:?}, expected {expected:?} (cap={cap}, range=[{}, {}], stack={}/{})",
         self.config.capacity(),
         self.accept_max,
         self.stack_addrs.len(),

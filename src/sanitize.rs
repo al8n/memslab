@@ -1,8 +1,8 @@
-//! What the pool tells the memory tool it runs under (design §4, U12 and
-//! U19). This module exists only under the cfgs of CI's tool runs, one for
-//! each tool, and no shipped build sets them. A crate that runs a tool over
-//! its own use of a pool sets the tool's cfg too: without it, the tool takes
-//! every byte of a mapped arena for initialized and in bounds.
+//! What the pool tells the memory tool it runs under (U12 and U19). This
+//! module exists only under the cfgs of CI's tool runs, one for each tool, and
+//! no shipped build sets them. A crate that runs a tool over its own use of a
+//! pool sets the tool's cfg too: without it, the tool takes every byte of a
+//! mapped arena for initialized and in bounds.
 //!
 //! | cfg | Tool | What it is told |
 //! |---|---|---|

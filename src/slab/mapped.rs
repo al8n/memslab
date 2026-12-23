@@ -15,8 +15,8 @@
 //!
 //! # The capsule
 //!
-//! This module is a capsule (design §4). Each of its `unsafe` operations sits
-//! in a block of its own:
+//! This module is a capsule. Each of its `unsafe` operations sits in a block of
+//! its own:
 //! - U13: `mmap_anonymous`, the reservation, in `Memory::new`;
 //! - U13a: a pointer into the mapping: `start.add(head)` and `base.add(kept)`
 //!   in `Memory::new`, and `base.add(pages.start)` in `Memory::discard`;
@@ -29,7 +29,7 @@
 //!   a memory tool about a new arena, and take it back before the arena is
 //!   unmapped.
 //!
-//! Every field that these proofs read is private to this module (§4, rule 1).
+//! Every field that these proofs read is private to this module.
 //! `Memory` keeps the promises of `slab.rs`.
 //!
 //! An arena that cannot be unmapped, or that is never released, stays mapped:
