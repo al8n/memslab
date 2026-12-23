@@ -5,8 +5,14 @@
 //! Each `unsafe` operation is one system call in a block of its own. What makes
 //! a call sound is the contract of the trait's method, or is said at the block.
 
-use core::{ffi::c_void, mem::MaybeUninit, ptr, ptr::NonNull, time::Duration};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use core::{
+  ffi::{c_int, c_void},
+  mem::{MaybeUninit, size_of},
+  ptr,
+  ptr::NonNull,
+  time::Duration,
+};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use rustix::{
   event::{EventfdFlags, eventfd},
@@ -17,6 +23,7 @@ use rustix::{
     io_uring_setup,
   },
   mm::{MapFlags, ProtFlags, mmap, munmap},
+  param,
   process::{Resource, getrlimit},
   thread::{CpuSet, sched_getaffinity},
 };
@@ -175,5 +182,34 @@ impl Kernel for Linux {
     (now.tv_sec as u64)
       .saturating_mul(1_000_000_000)
       .saturating_add(now.tv_nsec as u64)
+  }
+
+  #[inline]
+  fn page_size(&self) -> usize {
+    param::page_size()
+  }
+
+  #[inline]
+  fn is_tcp(&self, fd: &OwnedFd) -> bool {
+    let mut protocol: c_int = 0;
+    let mut len = size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: the call writes the protocol, which is one `c_int`, and its length,
+    // to memory that is there for them.
+    let answer = unsafe {
+      libc::getsockopt(
+        fd.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_PROTOCOL,
+        ptr::from_mut(&mut protocol).cast::<c_void>(),
+        ptr::from_mut(&mut len),
+      )
+    };
+    answer == 0 && protocol == libc::IPPROTO_TCP
+  }
+
+  #[inline]
+  unsafe fn own(&self, number: RawFd) -> OwnedFd {
+    // SAFETY: the caller's.
+    unsafe { OwnedFd::from_raw_fd(number) }
   }
 }

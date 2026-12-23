@@ -112,4 +112,18 @@ pub(crate) trait Kernel: Clone {
   /// `clock_gettime(2)`: the nanoseconds since some moment in the past. They
   /// never go back.
   fn now(&self) -> u64;
+
+  /// The length of a page: a power of two.
+  fn page_size(&self) -> usize;
+
+  /// `getsockopt(2)`: whether `fd` is a TCP socket.
+  fn is_tcp(&self, fd: &Self::Fd) -> bool;
+
+  /// Takes charge of a descriptor that an operation has made.
+  ///
+  /// # Safety
+  ///
+  /// A completion that was just read has brought `number` as a new descriptor.
+  /// Nobody else has it, and nobody else is told.
+  unsafe fn own(&self, number: RawFd) -> Self::Fd;
 }

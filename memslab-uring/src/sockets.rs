@@ -8,6 +8,9 @@
 //! So a socket that is closed goes through three steps: its operations are
 //! marked, its descriptor closes with the last of their entries, and its own
 //! event comes after the last of their events.
+//!
+//! A connection that is still to be accepted has its place from the start. So
+//! there is always room for one that the kernel has accepted.
 
 use crate::{
   error::OutOfMemory,
@@ -21,6 +24,8 @@ use crate::{
 enum State {
   /// The place has no tenant.
   Free,
+  /// It is kept for a connection that is still to be accepted.
+  Reserved,
   Open,
   /// It is being closed. No handle names it any more.
   Closing,
@@ -31,11 +36,16 @@ enum State {
 /// One place.
 #[derive(Debug)]
 pub(crate) struct Place<F> {
-  generation: u32,
+  /// The key of its tenant, or of the next one.
+  key: Key,
   state: State,
   /// How many of its operations have an entry in the kernel, or on the way
   /// there.
   entries: u32,
+  /// Whether it is TCP.
+  tcp: bool,
+  /// Whether one of its operations receives.
+  receives: bool,
   fd: Option<F>,
   /// The caller's own number for the close.
   token: u64,
@@ -68,9 +78,11 @@ impl<F> SocketTable<F> {
         break;
       }
       places.push(Place {
-        generation: 0,
+        key: Key::first(index),
         state: State::Free,
         entries: 0,
+        tcp: false,
+        receives: false,
         fd: None,
         token: 0,
         ops: List::EMPTY,
@@ -85,21 +97,49 @@ impl<F> SocketTable<F> {
     })
   }
 
-  /// Gives a socket a place. Without a free one it returns the descriptor.
-  pub(crate) fn adopt(&mut self, fd: F) -> Result<Key, F> {
-    let Some(index) = self.free.first() else {
-      return Err(fd);
-    };
+  /// Gives a socket a place, and notes whether it is `tcp`. Without a free place
+  /// it returns the descriptor.
+  pub(crate) fn adopt(&mut self, fd: F, tcp: bool) -> Result<Key, F> {
+    match self.reserve() {
+      Some(index) => self.settle(index, fd, tcp),
+      None => Err(fd),
+    }
+  }
+
+  /// Keeps a free place for a socket that is still to come.
+  pub(crate) fn reserve(&mut self) -> Option<u32> {
+    let index = self.free.first()?;
     self.free.remove(&mut self.places, index, queue);
-    let Some(place) = self.places.get_mut(index as usize) else {
+    self.places.get_mut(index as usize)?.state = State::Reserved;
+    Some(index)
+  }
+
+  /// Gives a socket the place at `index`, which was kept for it, and notes
+  /// whether it is `tcp`. If the place was not kept, this returns the descriptor.
+  pub(crate) fn settle(&mut self, index: u32, fd: F, tcp: bool) -> Result<Key, F> {
+    let Some(place) = self
+      .places
+      .get_mut(index as usize)
+      .filter(|place| place.state == State::Reserved)
+    else {
       return Err(fd);
     };
     place.state = State::Open;
+    place.tcp = tcp;
+    place.receives = false;
     place.fd = Some(fd);
-    Ok(Key {
-      index,
-      generation: place.generation,
-    })
+    Ok(place.key)
+  }
+
+  /// Gives back the place at `index`, which was kept for a socket that does not
+  /// come.
+  pub(crate) fn give_up(&mut self, index: u32) {
+    if let Some(place) = self.places.get_mut(index as usize)
+      && place.state == State::Reserved
+    {
+      place.state = State::Free;
+      self.free.push_first(&mut self.places, index, queue);
+    }
   }
 
   /// The place that `key` names, if its socket is open.
@@ -107,14 +147,41 @@ impl<F> SocketTable<F> {
   fn open(&mut self, key: Key) -> Option<&mut Place<F>> {
     self
       .places
-      .get_mut(key.index as usize)
-      .filter(|place| place.generation == key.generation && place.state == State::Open)
+      .get_mut(key.index() as usize)
+      .filter(|place| place.key == key && place.state == State::Open)
   }
 
   /// The operations of an open socket.
   #[inline]
   pub(crate) fn ops_of(&mut self, key: Key) -> Option<&mut List> {
     self.open(key).map(|place| &mut place.ops)
+  }
+
+  /// Whether an operation of an open socket receives.
+  #[inline]
+  pub(crate) fn receives(&self, key: Key) -> Option<bool> {
+    self
+      .places
+      .get(key.index() as usize)
+      .filter(|place| place.key == key && place.state == State::Open)
+      .map(|place| place.receives)
+  }
+
+  /// Notes whether an operation of the socket at `index` receives.
+  #[inline]
+  pub(crate) fn set_receives(&mut self, index: u32, receives: bool) {
+    if let Some(place) = self.places.get_mut(index as usize) {
+      place.receives = receives;
+    }
+  }
+
+  /// Whether the socket at `index` is TCP.
+  #[inline]
+  pub(crate) fn is_tcp(&self, index: u32) -> bool {
+    self
+      .places
+      .get(index as usize)
+      .is_some_and(|place| place.tcp)
   }
 
   /// The operations of the socket at `index`, open or not.
@@ -131,8 +198,8 @@ impl<F> SocketTable<F> {
   pub(crate) fn descriptor(&self, key: Key) -> Option<&F> {
     self
       .places
-      .get(key.index as usize)
-      .filter(|place| place.generation == key.generation && place.state == State::Open)
+      .get(key.index() as usize)
+      .filter(|place| place.key == key && place.state == State::Open)
       .and_then(|place| place.fd.as_ref())
   }
 
@@ -205,7 +272,7 @@ impl<F> SocketTable<F> {
     self.closed.remove(&mut self.places, index, queue);
     let place = self.places.get_mut(index as usize)?;
     place.state = State::Free;
-    place.generation = place.generation.wrapping_add(1);
+    place.key = place.key.next();
     let token = place.token;
     self.free.push_first(&mut self.places, index, queue);
     Some(token)

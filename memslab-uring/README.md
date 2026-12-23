@@ -2,7 +2,7 @@
 
 An io_uring ring for one thread. It holds every buffer for as long as the kernel may touch it, so its whole API is safe code for the caller, and it allocates nothing after startup. The buffers come from [memslab](https://github.com/al8n/memslab)'s slab pools.
 
-**This crate is being built, and is not published.** So far a ring can be created, take sockets in, close them, be woken from another thread, and be finished or dropped. The tables, and the rules that keep the kernel's memory and ours apart, are there. Receiving comes next, then sending.
+**This crate is being built, and is not published.** So far a ring accepts connections and receives from them, closes them, can be woken from another thread, and can be finished or dropped. Sending comes next.
 
 ## How it works
 
@@ -14,6 +14,9 @@ One thread owns the ring, and turns it:
 
 Whatever an operation needs moves into the ring, and comes back with the operation's last event. Nothing else can reach it meanwhile.
 
+- **Received bytes arrive in a slot of your pool.** One `recv` goes on until the connection ends, and brings an `RxBuf` each time that there is something. It is yours for as long as you want. `recycle` gives it back to the kernel, which is the fast way. Dropped, it goes back to the pool, and the kernel gets another slot.
+- **TCP is the fast case.** One entry in the kernel receives for as long as the connection lasts. Any other socket, such as a Unix socket, takes an entry for each buffer, which goes along with the next `turn`. The kernel would otherwise keep silent about its end, from Linux 6.17 on.
+- **When the pool has no slot left,** receives wait inside the ring, in the order in which they ran out of buffers, and go on when there is one again. Nothing is lost: the bytes stay in the sockets. `stats` shows how many wait.
 - **Sizes are fixed at startup.** `RingConfig` says how many operations, sockets and receive buffers there are. At a limit the ring refuses, and gives back what it was given. The completion queue has a place for everything that can be under way, so it cannot overflow.
 - **A cancelled operation still ends with an event,** and a closed socket's own event comes after those of its operations. Its descriptor closes when the kernel is done with the last of them, and not before. A descriptor number belongs to the whole process, and an entry that ran after the close could reach something else.
 - **Dropping a ring** cancels everything and waits for it, for at most a second. What the kernel still uses then is leaked, never freed. `finish` lets you wait longer, or decide.
