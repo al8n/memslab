@@ -6,13 +6,17 @@
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   cell::Cell,
+  net::{SocketAddr, TcpListener},
   os::fd::OwnedFd,
   time::Duration,
 };
 
-use memslab::{LocalSlabPool, PoolConfig};
-use memslab_uring::{Event, Ring, RingConfig, SubmitError, Wait};
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
+use memslab_uring::{Event, RecvEnd, Ring, RingConfig, SubmitError, Wait};
+use rustix::{
+  io::write,
+  net::{AddressFamily, SocketFlags, SocketType, accept_with, connect, socket_with, socketpair},
+};
 
 /// The system's allocator, which counts what the calling thread asks it for.
 struct Counting;
@@ -56,16 +60,41 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-fn socket() -> OwnedFd {
+fn stream() -> (OwnedFd, OwnedFd) {
   let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-  let (near, _far) = socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
-  near
+  socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap()
+}
+
+/// Both ends of a TCP connection.
+fn connection(listener: &TcpListener) -> (OwnedFd, OwnedFd) {
+  let flags = SocketFlags::CLOEXEC;
+  let far = socket_with(AddressFamily::INET, SocketType::STREAM, flags, None).unwrap();
+  connect(&far, &listener.local_addr().unwrap()).unwrap();
+  (accept_with(listener, flags).unwrap(), far)
+}
+
+/// A pool that never turns to the heap.
+fn pool(slots: u16) -> LocalSlabPool {
+  let config = PoolConfig::new()
+    .with_classes(&[ClassSpec::at_least(1, slots)])
+    .with_heap_fallback(HeapFallback::Never);
+  LocalSlabPool::new(config).unwrap()
+}
+
+/// Waits for the next event.
+fn next(ring: &mut Ring) -> Event {
+  loop {
+    if let Some(event) = ring.next_event() {
+      return event;
+    }
+    ring.turn(Wait::forever()).unwrap();
+  }
 }
 
 #[test]
 fn a_ring_allocates_nothing_after_its_creation() {
   let before = COUNT.get();
-  let pool = LocalSlabPool::new(PoolConfig::new()).unwrap();
+  let pool = pool(8);
   let mut ring = Ring::new(&RingConfig::new(8, 4), &pool).unwrap();
   assert!(COUNT.get() > before, "the counter counts");
 
@@ -74,9 +103,9 @@ fn a_ring_allocates_nothing_after_its_creation() {
   for round in 0..100 {
     let mut places = [None; 4];
     for place in &mut places {
-      *place = Some(ring.adopt(socket()).unwrap());
+      *place = Some(ring.adopt(stream().0).unwrap());
     }
-    let refused = ring.adopt(socket()).unwrap_err();
+    let refused = ring.adopt(stream().0).unwrap_err();
     assert_eq!(refused.error(), SubmitError::Full);
     for place in places.into_iter().flatten() {
       assert!(ring.descriptor(place).is_some());
@@ -97,6 +126,107 @@ fn a_ring_allocates_nothing_after_its_creation() {
     ring.turn(Wait::up_to(Duration::from_micros(10))).unwrap();
     assert!(ring.next_event().is_none());
     assert_eq!(ring.stats().strays, 0);
+  }
+  ring.finish(Duration::from_secs(1)).unwrap();
+  assert_eq!(COUNT.get(), before);
+}
+
+/// Receives that find buffers, wait for them, end and are cancelled, and buffers
+/// that go round, go back to the pool and are kept.
+#[test]
+fn receiving_allocates_nothing() {
+  let pool = pool(3);
+  let (class, _) = pool.classes().next().unwrap();
+  let config = RingConfig::new(8, 4).with_rx(2);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+  let before = COUNT.get();
+  for round in 0..100 {
+    let ends = || {
+      if round % 2 == 0 {
+        stream()
+      } else {
+        connection(&listener)
+      }
+    };
+    let (one, other) = (ends(), ends());
+    let sockets = [one.0, other.0].map(|near| ring.adopt(near).unwrap());
+    let mut fars = [Some(one.1), Some(other.1)];
+    let receives = [0, 1].map(|which| ring.recv(sockets[which], class, which as u64).unwrap());
+    let refused = ring.recv(sockets[0], class, 9).unwrap_err();
+    assert_eq!(refused, SubmitError::RecvInFlight);
+    // Five times what one buffer holds, so that all of them are used up.
+    for far in fars.iter().flatten() {
+      assert_eq!(write(far, &[7; 5 * 4096]), Ok(5 * 4096));
+    }
+    let (mut kept, mut got, mut count) = (None, [0; 2], 0);
+    while got != [5 * 4096; 2] {
+      let Event::Received { token, buf } = next(&mut ring) else {
+        panic!("not bytes");
+      };
+      got[token as usize] += buf.data().len();
+      count += 1;
+      match count % 3 {
+        0 => ring.recycle(buf),
+        1 => drop(buf),
+        // Until the next one is kept.
+        _ => drop(kept.replace(buf)),
+      }
+    }
+    assert!(kept.is_some() && count >= 10);
+    drop(kept);
+    fars[0] = None;
+    assert!(matches!(
+      next(&mut ring),
+      Event::RecvEnded { token: 0, why } if why == RecvEnd::Eof
+    ));
+    assert!(ring.cancel(receives[1]));
+    assert!(matches!(
+      next(&mut ring),
+      Event::RecvEnded { token: 1, why } if why == RecvEnd::Cancelled
+    ));
+    for socket in sockets {
+      ring.close(socket, round).unwrap();
+      assert!(matches!(next(&mut ring), Event::Closed { token } if token == round));
+    }
+  }
+  ring.finish(Duration::from_secs(1)).unwrap();
+  assert_eq!(COUNT.get(), before);
+}
+
+/// Accepts that bring a connection, and one that is cancelled.
+#[test]
+fn accepting_allocates_nothing() {
+  let pool = pool(2);
+  let mut ring = Ring::new(&RingConfig::new(8, 4), &pool).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let address: SocketAddr = listener.local_addr().unwrap();
+  let listener = ring.adopt(listener.into()).unwrap();
+
+  let before = COUNT.get();
+  for round in 0..50 {
+    let accept = ring.accept(listener, 1).unwrap();
+    let flags = SocketFlags::CLOEXEC;
+    let peer = socket_with(AddressFamily::INET, SocketType::STREAM, flags, None).unwrap();
+    connect(&peer, &address).unwrap();
+    let Event::Accepted { token: 1, result } = next(&mut ring) else {
+      panic!("not a connection");
+    };
+    let (socket, from) = result.unwrap();
+    assert!(from.is_some() && !ring.cancel(accept));
+    ring.close(socket, round).unwrap();
+    assert!(matches!(next(&mut ring), Event::Closed { token } if token == round));
+    let accept = ring.accept(listener, 2).unwrap();
+    ring.turn(Wait::now()).unwrap();
+    assert!(ring.cancel(accept));
+    assert!(matches!(
+      next(&mut ring),
+      Event::Accepted {
+        token: 2,
+        result: Err(_)
+      }
+    ));
   }
   ring.finish(Duration::from_secs(1)).unwrap();
   assert_eq!(COUNT.get(), before);

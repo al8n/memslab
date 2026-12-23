@@ -8,9 +8,13 @@
 //!
 //! # What it knows
 //!
-//! - Four operations: `NOP`, `POLL_ADD`, `ASYNC_CANCEL` and a single `RECV`.
-//! - Two kinds of file: a counter, as `eventfd(2)` makes, and one end of a
-//!   stream. A file lives while a descriptor or a request holds it.
+//! - Five operations: `NOP`, `POLL_ADD`, `ASYNC_CANCEL`, `ACCEPT` and `RECV`. A
+//!   `RECV` puts what it gets into memory that the entry names, or into the
+//!   buffers of a group. Into those it can go on.
+//! - Three kinds of file: a counter, as `eventfd(2)` makes, one end of a stream,
+//!   of TCP or of a pair of Unix sockets, and a listener. A file lives while a
+//!   descriptor or a request holds it, or while a listener has it for a later
+//!   accept.
 //! - Time passes only while a call waits.
 //!
 //! A wait that nothing would ever end is a panic here, because a real one would
@@ -20,8 +24,9 @@
 //!
 //! By itself it does what the real kernel does when nothing is in its way. A
 //! test can give it [choices](Sim::choose): then it takes entries in part,
-//! finishes operations in another order, lets a wait end early, or tries an
-//! operation again when a cancel looks for it.
+//! finishes operations in another order, and posts what ends them in yet another,
+//! lets a wait end early, tries an operation again when a cancel looks for it, or
+//! ends a receive for a reason of its own.
 
 use core::{
   alloc::Layout,
@@ -44,8 +49,8 @@ use rustix::{
   io::Errno,
   io_uring::{
     IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags, IoringFeatureFlags, IoringOp,
-    IoringRecvFlags, IoringRegisterOp, IoringSetupFlags, IoringSqFlags, io_uring_params,
-    io_uring_sqe,
+    IoringRecvFlags, IoringRegisterOp, IoringSetupFlags, IoringSqFlags, IoringSqeFlags,
+    SocketFlags, io_uring_buf_reg, io_uring_params, io_uring_sqe,
   },
   thread::CpuSet,
 };
@@ -53,8 +58,11 @@ use rustix::{
 use super::{Area, Kernel};
 use crate::queue::{Completion, Word};
 
+use self::buffers::{Buffers, Lent};
+
 #[cfg(test)]
 pub(crate) mod apart;
+pub(crate) mod buffers;
 
 /// What tells one release of Linux from another, as far as a ring can see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +72,25 @@ pub(crate) struct Release {
   /// One call runs at most so many deferred items, or as many as it waits for:
   /// from 6.13 on.
   batch: Option<u32>,
+  /// One call runs the newest deferred item first, and whatever comes while it
+  /// does: before 6.6. Then it runs the oldest first, and once it has done enough
+  /// it leaves what has come meanwhile to the next call.
+  newest_first: bool,
+  /// A receive that goes on stops when its socket says that it is empty: from
+  /// 6.6 on. Before, it always asks for another buffer first. So the one that
+  /// takes the last buffer ends for want of the next, though it needs none.
+  listens: bool,
+  /// Unix sockets say whether they are empty: from 6.17 on. TCP always did.
+  unix_speaks: bool,
+  /// Completions behind which others come are collected first, so many of them,
+  /// and posted then. So they are kept if they do not fit: before 6.10, and not
+  /// in 6.1. Otherwise their entry ends with the first one that does not fit.
+  stage: Option<usize>,
+  /// A completion that ends an entry waits for the end of the call's work, and is
+  /// posted behind the others: in 6.1 and 6.6. But 6.1 posts it at once if it has
+  /// given the operation up, because that was cancelled or finds no buffer. So there
+  /// "no buffer" can come before the completions that say who has got them.
+  ends_last: bool,
 }
 
 impl Release {
@@ -71,29 +98,55 @@ impl Release {
   pub(crate) const V6_1: Self = Self {
     no_array: false,
     batch: None,
+    newest_first: true,
+    listens: false,
+    unix_speaks: false,
+    stage: None,
+    ends_last: true,
   };
-  /// Linux 6.6, and 6.12, which differs from it in nothing that is known here.
+  /// Linux 6.6.
   pub(crate) const V6_6: Self = Self {
     no_array: true,
     batch: None,
+    newest_first: false,
+    listens: true,
+    unix_speaks: false,
+    stage: Some(16),
+    ends_last: true,
+  };
+  /// Linux 6.12.
+  pub(crate) const V6_12: Self = Self {
+    stage: None,
+    ends_last: false,
+    ..Self::V6_6
   };
   /// Linux 6.18.
   pub(crate) const V6_18: Self = Self {
     no_array: true,
     batch: Some(20),
+    newest_first: false,
+    listens: true,
+    unix_speaks: true,
+    stage: None,
+    ends_last: false,
   };
   /// Every release that differs from the others.
-  pub(crate) const ALL: [Self; 3] = [Self::V6_1, Self::V6_6, Self::V6_18];
+  pub(crate) const ALL: [Self; 4] = [Self::V6_1, Self::V6_6, Self::V6_12, Self::V6_18];
 
   /// The release that `major.minor` behaves as.
   pub(crate) fn of(major: u32, minor: u32) -> Self {
     let release = (major, minor);
     if release < (6, 6) {
       Self::V6_1
-    } else if release < (6, 13) {
+    } else if release < (6, 10) {
       Self::V6_6
+    } else if release < (6, 13) {
+      Self::V6_12
     } else {
-      Self::V6_18
+      Self {
+        unix_speaks: release >= (6, 17),
+        ..Self::V6_18
+      }
     }
   }
 }
@@ -163,8 +216,10 @@ struct World {
   clock: u64,
   /// How many descriptors this process may have open.
   descriptors: Option<u64>,
-  /// The requests of an instance that has gone, if they outlive it.
+  /// The requests of an instance that has gone, if they outlive it, and the
+  /// buffers that they can take.
   orphans: Vec<Request>,
+  orphaned: BTreeMap<u16, Buffers>,
   rules: Rules,
 }
 
@@ -182,6 +237,9 @@ pub(crate) struct Rules {
   /// A completion that does not fit is lost, as if there were no memory to keep
   /// it in.
   pub(crate) no_memory: bool,
+  /// There is never room for a completion behind which others of its entry are
+  /// to come, as if the queue were full.
+  pub(crate) no_room_for_more: bool,
   /// The next call to enter the ring is a panic.
   pub(crate) panic: bool,
 }
@@ -201,6 +259,7 @@ impl Sim {
       clock: 0,
       descriptors: None,
       orphans: Vec::new(),
+      orphaned: BTreeMap::new(),
       rules: Rules::default(),
     })))
   }
@@ -250,19 +309,38 @@ impl Sim {
   /// write where their entries said. On Linux 6.1 that happens on the thread of
   /// the ring, after its descriptor was closed.
   pub(crate) fn finish_orphans(&self) -> usize {
-    let orphans = core::mem::take(&mut self.0.borrow_mut().orphans);
+    let mut world = self.0.borrow_mut();
+    let orphans = core::mem::take(&mut world.orphans);
     for request in &orphans {
-      if let Wanted::Bytes { into, len, .. } = request.wanted {
-        for index in 0..len {
-          // SAFETY: `index` is below the length that the entry gave.
-          let place = unsafe { into.add(index) };
-          // SAFETY: the ring has to keep the memory for as long as the request
-          // has not completed, and it never has.
-          unsafe { place.write(0xEE) };
+      match request.wanted {
+        Wanted::Ready(_) => {}
+        Wanted::Bytes { into, len, .. } => scribble(into, len),
+        Wanted::Buffers { group, .. } => {
+          let buffers = world.orphaned.get_mut(&group).expect("its group");
+          while let Some(Lent { at, len, .. }) = buffers.next() {
+            buffers.used();
+            scribble(at, len as usize);
+          }
+        }
+        Wanted::Connection { address, len } => {
+          // SAFETY: the ring has to keep the length for as long as the accept has
+          // not completed, and it never has.
+          let room = unsafe { len.read() };
+          scribble(address, room as usize);
         }
       }
     }
     orphans.len()
+  }
+
+  /// The buffers of `group` that the kernel has.
+  pub(crate) fn lent(&self, group: u16) -> Vec<Lent> {
+    let world = self.0.borrow();
+    let instance = world.instance.as_ref().expect("an instance");
+    instance
+      .groups
+      .get(&group)
+      .map_or_else(Vec::new, Buffers::all)
   }
 
   pub(crate) fn release(&self) -> Release {
@@ -309,15 +387,52 @@ impl Sim {
     self.fd(Kind::Counter(0))
   }
 
-  /// Both ends of a new stream.
-  pub(crate) fn stream(&self) -> (SimFd, SimFd) {
+  /// A pair of Unix sockets, as `socketpair(2)` makes.
+  pub(crate) fn pair(&self) -> (SimFd, SimFd) {
+    self.stream(false)
+  }
+
+  /// Both ends of a TCP connection.
+  pub(crate) fn connection(&self) -> (SimFd, SimFd) {
+    self.stream(true)
+  }
+
+  fn stream(&self, tcp: bool) -> (SimFd, SimFd) {
     let first = self.0.borrow().files.all.len();
-    let end = |peer| Kind::Stream {
-      peer,
-      inbox: VecDeque::new(),
-      ended: false,
+    let ends = [first + 1, first].map(|peer| self.fd(Kind::stream(peer, tcp)));
+    ends.into()
+  }
+
+  /// A new listener, without a connection: for TCP, or for Unix sockets.
+  pub(crate) fn listener(&self, tcp: bool) -> SimFd {
+    let waiting = VecDeque::new();
+    self.fd(Kind::Listener { waiting, tcp })
+  }
+
+  /// Connects to a listener, from `address`: the bytes of a `sockaddr`. Returns
+  /// the peer's end. The other one waits to be accepted.
+  pub(crate) fn connect(&self, listener: &SimFd, address: &[u8]) -> SimFd {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(listener.number).expect("an open listener");
+    let near = world.files.all.len();
+    let Kind::Listener { waiting, tcp } = &mut world.files.all[id].kind else {
+      panic!("not a listener");
     };
-    (self.fd(end(first + 1)), self.fd(end(first)))
+    waiting.push_back((near, address.to_vec()));
+    let tcp = *tcp;
+    // The listener holds it.
+    world.files.all.push(File {
+      kind: Kind::stream(near + 1, tcp),
+      holders: 1,
+    });
+    let far = world.files.add(Kind::stream(near, tcp));
+    world.files.changed.push(id);
+    world.wake();
+    drop(world);
+    SimFd {
+      number: far,
+      kernel: self.clone(),
+    }
   }
 
   fn fd(&self, kind: Kind) -> SimFd {
@@ -362,12 +477,31 @@ impl Sim {
     world.wake();
   }
 
+  /// Closes one end of a TCP connection, and resets it for the other.
+  pub(crate) fn reset(&self, end: SimFd) {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(end.number).expect("an open end");
+    let Kind::Stream {
+      peer, tcp: true, ..
+    } = world.files.all[id].kind
+    else {
+      panic!("not TCP");
+    };
+    if let Kind::Stream { gone, .. } = &mut world.files.all[peer].kind {
+      *gone = Some(Gone::Reset);
+    }
+    // The peer is woken twice: its state has changed, and it has an error. The
+    // other time is when the descriptor closes, behind this.
+    world.files.changed.push(peer);
+    world.wake();
+  }
+
   /// Whether a read from this end of a stream finds that the other one is gone.
   pub(crate) fn at_end(&self, end: &SimFd) -> bool {
     let world = self.0.borrow();
     let id = world.files.find(end.number).expect("an open end");
     matches!(&world.files.all[id].kind,
-      Kind::Stream { inbox, ended: true, .. } if inbox.is_empty())
+      Kind::Stream { inbox, gone: Some(_), .. } if inbox.is_empty())
   }
 }
 
@@ -414,6 +548,7 @@ impl World {
         self.files.release(request.file);
         self.orphans.push(request);
       }
+      self.orphaned = core::mem::take(&mut instance.groups);
       self.instance = None;
       self.wake();
     }
@@ -513,6 +648,13 @@ impl Kernel for Sim {
         assert!(mask == near(), "the processors of the calling thread");
         Ok(0)
       }
+      IoringRegisterOp::RegisterPbufRing => {
+        assert_eq!(count, 1);
+        // SAFETY: the caller's memory describes a ring of buffers.
+        let buffers = unsafe { arg.cast::<io_uring_buf_reg>().read() };
+        let instance = world.instance.as_mut().ok_or(Errno::BADF)?;
+        instance.register_buffers(&buffers)
+      }
       other => panic!("the ring does not make this registration: {other:?}"),
     }
   }
@@ -583,15 +725,53 @@ impl Kernel for Sim {
   fn now(&self) -> u64 {
     self.0.borrow().clock
   }
+
+  fn page_size(&self) -> usize {
+    PAGE
+  }
+
+  fn is_tcp(&self, fd: &SimFd) -> bool {
+    let world = self.0.borrow();
+    let id = world.files.find(fd.number).expect("an open descriptor");
+    match world.files.all[id].kind {
+      Kind::Stream { tcp, .. } | Kind::Listener { tcp, .. } => tcp,
+      Kind::Counter(_) | Kind::Ring => false,
+    }
+  }
+
+  unsafe fn own(&self, number: RawFd) -> SimFd {
+    let known = self.0.borrow().files.find(number);
+    assert!(known.is_some(), "a descriptor that nobody has made");
+    SimFd {
+      number,
+      kernel: self.clone(),
+    }
+  }
 }
 
+/// The length of a page of this kernel.
+const PAGE: usize = 4096;
+
 /// The operations that this kernel has.
-const OPERATIONS: [IoringOp; 4] = [
+const OPERATIONS: [IoringOp; 5] = [
   IoringOp::Nop,
   IoringOp::PollAdd,
   IoringOp::AsyncCancel,
   IoringOp::Recv,
+  IoringOp::Accept,
 ];
+
+/// Writes over the `len` bytes at `at`, as a request does that outlives its ring.
+/// Whoever has freed them is caught.
+fn scribble(at: *mut u8, len: usize) {
+  for index in 0..len {
+    // SAFETY: `index` is below the length that the ring gave.
+    let place = unsafe { at.add(index) };
+    // SAFETY: the ring has to keep the memory for as long as the request has not
+    // completed, and it never has.
+    unsafe { place.write(0xEE) };
+  }
+}
 
 /// Says in the memory of a probe that there is `operation`.
 ///
@@ -629,10 +809,14 @@ impl World {
     let target = instance.read_by_ring().wrapping_add(at_least);
     let interrupted = instance.choices.rarely();
     let ended = loop {
+      let has_work = self.instance.as_ref().is_some_and(Engine::has_work);
       let ended = if interrupted {
         Err(Errno::INTR)
       } else if within == Some(Duration::ZERO) {
         Err(Errno::TIME)
+      } else if has_work {
+        // It does not sleep yet.
+        Ok(())
       } else if let Some(Soon::Signal(counter)) = self.soon.pop_front() {
         self.signal(counter);
         Ok(())
@@ -712,16 +896,63 @@ enum Kind {
     /// The other end, which is a file too.
     peer: usize,
     inbox: VecDeque<u8>,
-    /// Whether the other end is gone.
-    ended: bool,
+    /// How the other end has gone, if it has.
+    gone: Option<Gone>,
+    /// Whether it is TCP, and not a Unix socket.
+    tcp: bool,
+  },
+  Listener {
+    /// The connections that wait to be accepted: this side's end of each, and
+    /// the address of the other side.
+    waiting: VecDeque<(usize, Vec<u8>)>,
+    tcp: bool,
   },
   Ring,
 }
 
+/// How the other end of a stream has gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+  /// It is closed. A read finds the end.
+  Closed,
+  /// It has reset the connection. The next read behind the last bytes fails, and
+  /// the ones after that find the end.
+  Reset,
+}
+
+impl Gone {
+  /// What a read finds behind the last bytes.
+  fn read(gone: &mut Self) -> Result<i32, Errno> {
+    match core::mem::replace(gone, Self::Closed) {
+      Self::Closed => Ok(0),
+      Self::Reset => Err(Errno::CONNRESET),
+    }
+  }
+}
+
+impl Kind {
+  /// One end of a new stream, whose other end is `peer`.
+  fn stream(peer: usize, tcp: bool) -> Self {
+    Self::Stream {
+      peer,
+      inbox: VecDeque::new(),
+      gone: None,
+      tcp,
+    }
+  }
+}
+
 impl Files {
+  /// Adds a file, and opens a descriptor for it.
   fn add(&mut self, kind: Kind) -> RawFd {
     let id = self.all.len();
     self.all.push(File { kind, holders: 1 });
+    self.describe(id)
+  }
+
+  /// Opens a descriptor for a file. It takes the place of one of the file's
+  /// holders.
+  fn describe(&mut self, id: usize) -> RawFd {
     let number = match self.open.iter().position(Option::is_none) {
       Some(number) => number,
       None => {
@@ -743,17 +974,26 @@ impl Files {
   }
 
   /// Lets go of a file. When nobody holds one end of a stream any more, the
-  /// other end finds out.
+  /// other end finds out. With a listener go the connections that wait in it.
   fn release(&mut self, id: usize) {
     self.all[id].holders -= 1;
     if self.all[id].holders > 0 {
       return;
     }
-    if let Kind::Stream { peer, .. } = self.all[id].kind {
-      if let Kind::Stream { ended, .. } = &mut self.all[peer].kind {
-        *ended = true;
+    match &mut self.all[id].kind {
+      Kind::Stream { peer, .. } => {
+        let peer = *peer;
+        if let Kind::Stream { gone, .. } = &mut self.all[peer].kind {
+          gone.get_or_insert(Gone::Closed);
+        }
+        self.changed.push(peer);
       }
-      self.changed.push(peer);
+      Kind::Listener { waiting, .. } => {
+        for (near, _) in core::mem::take(waiting) {
+          self.release(near);
+        }
+      }
+      Kind::Counter(_) | Kind::Ring => {}
     }
   }
 
@@ -762,11 +1002,18 @@ impl Files {
     match &self.all[id].kind {
       Kind::Counter(0) => PollFlags::OUT,
       Kind::Counter(_) => PollFlags::IN | PollFlags::OUT,
-      Kind::Stream { inbox, ended, .. } => match (inbox.is_empty(), ended) {
-        (_, true) => PollFlags::IN | PollFlags::OUT | PollFlags::RDHUP | PollFlags::HUP,
-        (false, false) => PollFlags::IN | PollFlags::OUT,
-        (true, false) => PollFlags::OUT,
-      },
+      Kind::Stream { inbox, gone, .. } => {
+        let end = PollFlags::IN | PollFlags::RDHUP | PollFlags::HUP;
+        let more = match gone {
+          Some(Gone::Reset) => end | PollFlags::ERR,
+          Some(Gone::Closed) => end,
+          None if inbox.is_empty() => PollFlags::empty(),
+          None => PollFlags::IN,
+        };
+        more | PollFlags::OUT
+      }
+      Kind::Listener { waiting, .. } if waiting.is_empty() => PollFlags::empty(),
+      Kind::Listener { .. } => PollFlags::IN,
       Kind::Ring => PollFlags::empty(),
     }
   }
@@ -843,11 +1090,15 @@ struct Engine {
   tail: u32,
   requests: BTreeMap<u64, Request>,
   next: u64,
+  groups: BTreeMap<u16, Buffers>,
   /// The requests whose work waits for the ring's next call.
   work: VecDeque<u64>,
   /// The completions that did not fit.
   kept: VecDeque<Completion>,
-  /// The completions of the entries of one call.
+  /// The completions that are collected first.
+  staged: Vec<Completion>,
+  /// The completions that are posted when a call is done with its entries, or with
+  /// its deferred work.
   batch: Vec<Completion>,
   /// How many entries were taken.
   taken: u64,
@@ -866,6 +1117,8 @@ struct Request {
   file: usize,
   wanted: Wanted,
   state: State,
+  /// How many events have woken it since it was last at work.
+  wakes: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -876,6 +1129,17 @@ enum Wanted {
     len: usize,
     /// Whether to wait for the file before the first try.
     wait_first: bool,
+  },
+  /// Bytes, into the next buffer of `group`. Or into one after another, each time
+  /// that there are some, if it `goes_on`.
+  Buffers {
+    group: u16,
+    goes_on: bool,
+  },
+  /// A connection, whose address goes to `address`, and its length to `len`.
+  Connection {
+    address: *mut u8,
+    len: *mut u32,
   },
 }
 
@@ -943,8 +1207,10 @@ impl Engine {
       tail: u32::MAX - 5,
       requests: BTreeMap::new(),
       next: 0,
+      groups: BTreeMap::new(),
       work: VecDeque::new(),
       kept: VecDeque::new(),
+      staged: Vec::new(),
       batch: Vec::new(),
       taken: 0,
       choices: Choices::default(),
@@ -1019,11 +1285,7 @@ impl Engine {
       self.head = self.head.wrapping_add(1);
       self.taken += 1;
     }
-    while !self.batch.is_empty() {
-      let next = self.choices.of(self.batch.len());
-      let completion = self.batch.remove(next);
-      self.post(completion);
-    }
+    self.post_batch();
     let word = self
       .word(offset::SQ_HEAD)
       .expect("the queues are mapped while entries are taken");
@@ -1083,7 +1345,10 @@ impl Engine {
       let at = unsafe { block.at.cast::<io_uring_sqe>().add(index as usize) };
       // SAFETY: the ring wrote the whole entry before the tail that covers it.
       let entry = unsafe { at.read() };
-      let names_a_file = matches!(entry.opcode, IoringOp::PollAdd | IoringOp::Recv);
+      let names_a_file = matches!(
+        entry.opcode,
+        IoringOp::PollAdd | IoringOp::Recv | IoringOp::Accept
+      );
       queued.push((entry.user_data.u64_(), names_a_file.then_some(entry.fd)));
     }
     queued
@@ -1092,7 +1357,11 @@ impl Engine {
   /// Starts an operation. Returns its result if it is over at once.
   fn start(&mut self, files: &mut Files, entry: &io_uring_sqe) -> Result<Option<i32>, Errno> {
     let fields = Fields::of(entry);
-    if !entry.flags.is_empty() || entry.personality != 0 {
+    let selects = entry.flags == IoringSqeFlags::BUFFER_SELECT;
+    if !(entry.flags.is_empty() || selects && entry.opcode == IoringOp::Recv) {
+      return Err(Errno::INVAL);
+    }
+    if entry.personality != 0 {
       return Err(Errno::INVAL);
     }
     match entry.opcode {
@@ -1127,6 +1396,7 @@ impl Engine {
             file,
             wanted: Wanted::Ready(with_trouble(events)),
             state: State::Armed,
+            wakes: 0,
           },
         ))
       }
@@ -1156,6 +1426,55 @@ impl Engine {
           Err(Errno::NOENT)
         }
       }
+      IoringOp::Recv if selects => {
+        let flags = IoringRecvFlags::from_bits_retain(fields.priority);
+        let goes_on = flags.contains(IoringRecvFlags::MULTISHOT);
+        assert_eq!(
+          flags.difference(IoringRecvFlags::MULTISHOT),
+          IoringRecvFlags::POLL_FIRST
+        );
+        // Some releases take a length here, as a limit.
+        if fields.offset != 0 || fields.file != 0 || fields.len != 0 {
+          return Err(Errno::INVAL);
+        }
+        fields.nothing_left_over(&["address", "flags"]);
+        let file = files.find(entry.fd).ok_or(Errno::BADF)?;
+        Ok(self.begin(
+          files,
+          Request {
+            user_data: entry.user_data.u64_(),
+            fd: entry.fd,
+            file,
+            wanted: Wanted::Buffers {
+              group: fields.buffer,
+              goes_on,
+            },
+            state: State::Armed,
+            wakes: 0,
+          },
+        ))
+      }
+      IoringOp::Accept => {
+        if fields.priority != 0 || fields.len != 0 || fields.buffer != 0 || fields.file != 0 {
+          return Err(Errno::INVAL);
+        }
+        assert_eq!(fields.flags, SocketFlags::CLOEXEC.bits());
+        let file = files.find(entry.fd).ok_or(Errno::BADF)?;
+        Ok(self.begin(
+          files,
+          Request {
+            user_data: entry.user_data.u64_(),
+            fd: entry.fd,
+            file,
+            wanted: Wanted::Connection {
+              address: fields.pointer,
+              len: fields.second.cast(),
+            },
+            state: State::Armed,
+            wakes: 0,
+          },
+        ))
+      }
       IoringOp::Recv => {
         if fields.offset != 0 || fields.file != 0 {
           return Err(Errno::INVAL);
@@ -1176,6 +1495,7 @@ impl Engine {
               wait_first: priority.contains(IoringRecvFlags::POLL_FIRST),
             },
             state: State::Armed,
+            wakes: 0,
           },
         ))
       }
@@ -1214,22 +1534,30 @@ impl Engine {
   /// its file with it.
   fn begin(&mut self, files: &mut Files, mut request: Request) -> Option<i32> {
     let id = self.next;
-    if matches!(
-      request.wanted,
-      Wanted::Bytes {
-        wait_first: true,
-        ..
-      }
-    ) {
+    let waits_first = match request.wanted {
+      Wanted::Bytes { wait_first, .. } => wait_first,
+      Wanted::Buffers { goes_on, .. } => !goes_on,
+      Wanted::Ready(_) | Wanted::Connection { .. } => false,
+    };
+    if waits_first {
       // It waits for its file, and only then tries. If the file is ready while
       // it settles down to wait, the try is work for the ring's next call.
       if files.ready(request.file).contains(PollFlags::IN) {
         request.state = State::Retried;
         self.defer(id);
       }
+    } else if let Wanted::Buffers { .. } = request.wanted {
+      // So does this one. But it goes on waiting while it works, and so a cancel
+      // finds it at any time.
+      let ready = files.ready(request.file) & with_trouble(PollFlags::IN);
+      if !ready.is_empty() {
+        request.state = State::Woken(ready);
+        request.wakes = 1;
+        self.defer(id);
+      }
     } else if let Some(result) = attempt(files, &request) {
       return Some(result);
-    } else if matches!(request.wanted, Wanted::Bytes { .. }) && self.choices.rarely() {
+    } else if !matches!(request.wanted, Wanted::Ready(_)) && self.choices.rarely() {
       // Something has come after the first try, and will be gone when the kernel
       // tries again.
       request.state = State::Retried;
@@ -1241,31 +1569,43 @@ impl Engine {
     None
   }
 
-  /// Wakes the requests whose files have changed.
+  /// Wakes the requests whose files have changed. A listener wakes one accept
+  /// alone each time, the oldest.
   fn wake(&mut self, files: &mut Files) {
     for file in core::mem::take(&mut files.changed) {
       let ready = files.ready(file);
       let mut woken = Vec::new();
+      let mut accept_is_woken = false;
       for (&id, request) in &mut self.requests {
         if request.file != file {
           continue;
         }
         let events = match request.wanted {
           Wanted::Ready(events) => events,
-          Wanted::Bytes { .. } => with_trouble(PollFlags::IN),
+          Wanted::Bytes { .. } | Wanted::Buffers { .. } | Wanted::Connection { .. } => {
+            with_trouble(PollFlags::IN)
+          }
         };
         if !ready.intersects(events) {
           continue;
         }
-        if request.state == State::Armed {
+        request.wakes += 1;
+        let accepts = matches!(request.wanted, Wanted::Connection { .. });
+        if request.state == State::Armed && !(accepts && accept_is_woken) {
           request.state = State::Woken(ready & events);
           woken.push(id);
+          accept_is_woken |= accepts;
         }
       }
       for id in woken {
         self.defer(id);
       }
     }
+  }
+
+  /// Whether the ring's call has work to do.
+  fn has_work(&self) -> bool {
+    !self.work.is_empty() && !self.rules.no_deferred_work
   }
 
   /// Runs the work that waits for the ring's call. The releases that limit it
@@ -1279,13 +1619,26 @@ impl Engine {
       (Some(batch), Pass::BeforeTheWait) => batch.max(at_least),
       (Some(_), Pass::InTheWait) => at_least,
     };
-    for _ in 0..at_most {
-      let next = self.choices.of(self.work.len());
-      let Some(id) = self.work.remove(next) else {
+    let mut done = 0;
+    while done < at_most && !self.work.is_empty() {
+      let mut round = core::mem::take(&mut self.work);
+      if self.release.newest_first {
+        round.make_contiguous().reverse();
+      }
+      while done < at_most && !round.is_empty() {
+        let next = self.choices.of(round.len());
+        let id = round.remove(next).expect("one of those that are there");
+        self.finish(files, id);
+        done += 1;
+      }
+      // What is left comes before what has come meanwhile.
+      round.append(&mut self.work);
+      self.work = round;
+      if done >= at_least && !self.release.newest_first {
         break;
-      };
-      self.finish(files, id);
+      }
     }
+    self.post_batch();
     if self.work.is_empty() {
       self.lower(IoringSqFlags::TASKRUN);
     }
@@ -1294,29 +1647,191 @@ impl Engine {
   /// Runs one item of work.
   fn finish(&mut self, files: &mut Files, id: u64) {
     let request = self.requests[&id];
-    let result = match request.state {
-      State::Cancelled => Some(Err(Errno::CANCELED)),
-      State::Woken(ready) if matches!(request.wanted, Wanted::Ready(_)) => {
-        Some(Ok(i32::from(ready.bits())))
+    let last = match (request.state, request.wanted) {
+      (State::Armed, _) => unreachable!("an armed request has no work"),
+      (State::Cancelled, _) => Some(completed(request.user_data, Err(Errno::CANCELED))),
+      (_, Wanted::Buffers { .. }) => match self.serve(files, id) {
+        Pause::Over(last) => Some(last),
+        Pause::Empty => None,
+        Pause::Later => {
+          self.defer(id);
+          return;
+        }
+      },
+      (State::Woken(ready), Wanted::Ready(_)) => {
+        Some(completed(request.user_data, Ok(i32::from(ready.bits()))))
       }
-      State::Woken(_) | State::Retried => attempt(files, &request).map(Ok),
-      State::Armed => unreachable!("an armed request has no work"),
+      (State::Woken(_) | State::Retried, _) => {
+        attempt(files, &request).map(|result| completed(request.user_data, Ok(result)))
+      }
     };
-    match result {
-      Some(result) => {
+    match last {
+      Some(completion) => {
         self.requests.remove(&id);
         files.release(request.file);
         self.wake(files);
-        self.post(completed(request.user_data, result));
+        let given_up = match (request.state, request.wanted) {
+          (State::Cancelled, Wanted::Ready(_)) => false,
+          (State::Cancelled, _) => true,
+          _ => completion.outcome() == Err(Errno::NOBUFS),
+        };
+        let hurries = self.release.newest_first && given_up;
+        if self.release.ends_last && !hurries || self.choices.of(2) == 1 {
+          self.batch.push(completion);
+        } else {
+          self.post(completion);
+        }
       }
       None => {
-        self.requests.get_mut(&id).expect("still there").state = State::Armed;
+        let request = self.requests.get_mut(&id).expect("still there");
+        (request.state, request.wakes) = (State::Armed, 0);
       }
     }
   }
 
-  /// Posts a completion, or keeps it while the queue is full.
+  /// Lets a receive into the buffers of a group work.
+  ///
+  /// It works once for all the events that have woken it. Only if they were
+  /// several, and the other end is gone, it works a second time. So one that is
+  /// woken once, or finds something when it comes, can hand over the last bytes
+  /// and then wait for ever: see [`receive`](Self::receive).
+  fn serve(&mut self, files: &mut Files, id: u64) -> Pause {
+    let request = self.requests[&id];
+    let ready = files.ready(request.file);
+    if request.wakes > 1 && !ready.contains(PollFlags::IN) {
+      return Pause::Empty;
+    }
+    let again = request.wakes > 1 && ready.contains(PollFlags::RDHUP);
+    if again {
+      self.requests.get_mut(&id).expect("still there").wakes = 1;
+    }
+    match self.receive(files, &request) {
+      Pause::Empty if again => self.receive(files, &request),
+      pause => pause,
+    }
+  }
+
+  /// Receives into the buffers of a group, a completion for each, until the
+  /// socket is empty or something stops it.
+  fn receive(&mut self, files: &mut Files, request: &Request) -> Pause {
+    let Wanted::Buffers { group, goes_on } = request.wanted else {
+      unreachable!("nobody else has a group");
+    };
+    let over = |result| Pause::Over(completed(request.user_data, result));
+    if self.choices.rarely() {
+      return self.stop(request, group);
+    }
+    // One round, and 32 more. Then the others have their turn.
+    let rounds = if self.release.listens { 33 } else { u32::MAX };
+    for _ in 0..rounds {
+      let Kind::Stream {
+        inbox, gone, tcp, ..
+      } = &mut files.all[request.file].kind
+      else {
+        return over(Err(Errno::NOTSOCK));
+      };
+      // It asks for a buffer first, and then looks whether there is something.
+      let Some(buffer) = self.groups.get(&group).and_then(Buffers::next) else {
+        return over(Err(Errno::NOBUFS));
+      };
+      if inbox.is_empty() {
+        return match gone {
+          Some(gone) => over(Gone::read(gone)),
+          None => Pause::Empty,
+        };
+      }
+      let count = inbox.len().min(buffer.len as usize);
+      // SAFETY: the ring has lent `len` bytes there, and `count` is no more.
+      unsafe { fill(buffer.at, inbox.drain(..count)) };
+      // If the other end is closed, TCP says that there is more behind the last
+      // bytes. After a reset it says that it is empty, and so does a Unix socket
+      // after any end.
+      let says_so = if *tcp {
+        *gone != Some(Gone::Closed)
+      } else {
+        self.release.unix_speaks
+      };
+      let empty = inbox.is_empty() && says_so;
+      self.groups.get_mut(&group).expect("found just now").used();
+      let bytes = filled(request.user_data, Ok(count as i32), buffer.number);
+      if !goes_on || !self.post_if_there_is_room(with_more(bytes)) {
+        return Pause::Over(bytes);
+      }
+      if empty && self.release.listens {
+        return Pause::Empty;
+      }
+    }
+    Pause::Later
+  }
+
+  /// Ends a receive for a reason of the kernel's own, or makes it wait for the
+  /// others. An error can name the next buffer, and then either has used it up or
+  /// not.
+  fn stop(&mut self, request: &Request, group: u16) -> Pause {
+    let next = self.groups.get(&group).and_then(Buffers::next);
+    match (self.choices.of(4), next) {
+      (0, _) | (2.., None) => Pause::Later,
+      (1, _) => Pause::Over(completed(request.user_data, Err(Errno::CANCELED))),
+      (choice, Some(buffer)) => {
+        if choice == 2 {
+          self.groups.get_mut(&group).expect("found just now").used();
+        }
+        Pause::Over(filled(request.user_data, Err(Errno::INTR), buffer.number))
+      }
+    }
+  }
+
+  /// Tells the kernel where the buffers of a group are lent.
+  fn register_buffers(&mut self, buffers: &io_uring_buf_reg) -> Result<u32, Errno> {
+    let at = buffers.ring_addr.ptr.cast::<u8>();
+    let entries = NonNull::new(at).ok_or(Errno::FAULT)?;
+    if !at.addr().is_multiple_of(PAGE) || !buffers.ring_entries.is_power_of_two() {
+      return Err(Errno::INVAL);
+    }
+    if buffers.ring_entries >= 65_536 || buffers.flags != 0 || buffers.resv != [0; 3] {
+      return Err(Errno::INVAL);
+    }
+    if self.groups.contains_key(&buffers.bgid) {
+      return Err(Errno::EXIST);
+    }
+    // The kernel holds on to whole pages, so all of them have to be the ring's.
+    let bytes = (16 * buffers.ring_entries as usize).next_multiple_of(PAGE);
+    for page in (0..bytes).step_by(PAGE) {
+      // SAFETY: the byte lies in the last page or before it.
+      let last = unsafe { entries.add(page + PAGE - 1) };
+      // SAFETY: the ring says that the memory is there. It is zeroed.
+      assert_eq!(unsafe { last.read() }, 0);
+    }
+    // SAFETY: the ring says that so many entries are there, until it goes.
+    let group = unsafe { Buffers::new(entries, buffers.ring_entries) };
+    self.groups.insert(buffers.bgid, group);
+    Ok(0)
+  }
+
+  /// Posts a completion, or keeps it while the queue is full. It comes behind the
+  /// staged ones.
   fn post(&mut self, completion: Completion) {
+    self.post_staged();
+    self.post_now(completion);
+  }
+
+  /// Posts the completions that were held back, behind the staged ones.
+  fn post_batch(&mut self) {
+    self.post_staged();
+    while !self.batch.is_empty() {
+      let next = self.choices.of(self.batch.len());
+      let completion = self.batch.remove(next);
+      self.post_now(completion);
+    }
+  }
+
+  fn post_staged(&mut self) {
+    for completion in core::mem::take(&mut self.staged) {
+      self.post_now(completion);
+    }
+  }
+
+  fn post_now(&mut self, completion: Completion) {
     if !self.kept.is_empty() || self.unread() == self.completions {
       if self.rules.no_memory {
         let lost = self
@@ -1330,6 +1845,29 @@ impl Engine {
       return;
     }
     self.write(completion);
+  }
+
+  /// Posts a completion behind which others of its entry are to come. If the
+  /// kernel does not keep one of those, and there is no room, it says so.
+  fn post_if_there_is_room(&mut self, completion: Completion) -> bool {
+    if let Some(most) = self.release.stage
+      && !self.rules.no_room_for_more
+    {
+      if self.staged.len() == most {
+        self.post_staged();
+      }
+      let kept = !self.kept.is_empty();
+      if !kept {
+        self.staged.push(completion);
+      }
+      return !kept;
+    }
+    let full = !self.kept.is_empty() || self.unread() == self.completions;
+    let room = !full && !self.rules.no_room_for_more;
+    if room {
+      self.write(completion);
+    }
+    room
   }
 
   fn write(&mut self, completion: Completion) {
@@ -1367,6 +1905,44 @@ fn completed(user_data: u64, result: Result<i32, Errno>) -> Completion {
   Completion::new(user_data, result, IoringCqeFlags::empty())
 }
 
+/// The last completion of an entry, which names a buffer.
+fn filled(user_data: u64, result: Result<i32, Errno>, buffer: u16) -> Completion {
+  let result = result.unwrap_or_else(|errno| -errno.raw_os_error());
+  let flags = IoringCqeFlags::BUFFER.bits() | u32::from(buffer) << 16;
+  Completion::new(user_data, result, IoringCqeFlags::from_bits_retain(flags))
+}
+
+/// The same completion, when it is not the last one of its entry.
+fn with_more(completion: Completion) -> Completion {
+  let flags = completion.flags() | IoringCqeFlags::MORE;
+  Completion::new(completion.user_data(), completion.result(), flags)
+}
+
+/// Writes `bytes` to `at`.
+///
+/// # Safety
+///
+/// So many bytes can be written there, and nobody else touches them.
+unsafe fn fill(at: *mut u8, bytes: impl Iterator<Item = u8>) {
+  for (index, byte) in bytes.enumerate() {
+    // SAFETY: the caller's.
+    let place = unsafe { at.add(index) };
+    // SAFETY: the caller's.
+    unsafe { place.write(byte) };
+  }
+}
+
+/// What a receive that goes on does for now.
+#[derive(Debug)]
+enum Pause {
+  /// Nothing any more. This is its last completion.
+  Over(Completion),
+  /// It waits, because its socket is empty.
+  Empty,
+  /// It goes on, but the others have their turn first.
+  Later,
+}
+
 /// `events`, and what a poll reports whether it was asked to or not.
 fn with_trouble(events: PollFlags) -> PollFlags {
   let hang_up = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
@@ -1384,21 +1960,37 @@ fn attempt(files: &mut Files, request: &Request) -> Option<i32> {
       let ready = files.ready(request.file) & events;
       return (!ready.is_empty()).then(|| i32::from(ready.bits()));
     }
+    Wanted::Buffers { .. } => unreachable!("it has a way of its own"),
+    Wanted::Connection { address, len } => {
+      let waiting = match &mut files.all[request.file].kind {
+        Kind::Listener { waiting, .. } => waiting,
+        Kind::Stream { .. } => return Some(-Errno::INVAL.raw_os_error()),
+        Kind::Counter(_) | Kind::Ring => return Some(-Errno::NOTSOCK.raw_os_error()),
+      };
+      let (near, peer) = waiting.pop_front()?;
+      // SAFETY: the entry names a length that can be read and written until this
+      // completion.
+      let room = unsafe { len.read() } as usize;
+      let whole = peer.len() as u32;
+      // SAFETY: the length says that there is room for so many bytes.
+      unsafe { fill(address, peer.into_iter().take(room)) };
+      // SAFETY: as above. It is the length of the whole address.
+      unsafe { len.write(whole) };
+      return Some(files.describe(near));
+    }
     Wanted::Bytes { into, len, .. } => (into, len),
   };
-  let Kind::Stream { inbox, ended, .. } = &mut files.all[request.file].kind else {
+  let Kind::Stream { inbox, gone, .. } = &mut files.all[request.file].kind else {
     return Some(-Errno::NOTSOCK.raw_os_error());
   };
   if inbox.is_empty() {
-    return ended.then_some(0);
+    let end = Gone::read(gone.as_mut()?);
+    return Some(end.unwrap_or_else(|errno| -errno.raw_os_error()));
   }
   let count = len.min(inbox.len());
-  for (index, byte) in inbox.drain(..count).enumerate() {
-    // SAFETY: `index` is below `len`, and the entry named that many bytes.
-    let place = unsafe { into.add(index) };
-    // SAFETY: the entry lets the kernel write there until this completion.
-    unsafe { place.write(byte) };
-  }
+  // SAFETY: the entry named `len` bytes, and lets the kernel write there until
+  // this completion.
+  unsafe { fill(into, inbox.drain(..count)) };
   Some(count as i32)
 }
 
@@ -1407,6 +1999,8 @@ fn attempt(files: &mut Files, request: &Request) -> Option<i32> {
 struct Fields {
   priority: u16,
   offset: u64,
+  /// The offset, where it is a second address.
+  second: *mut u8,
   address: u64,
   pointer: *mut u8,
   len: u32,
@@ -1425,6 +2019,8 @@ impl Fields {
       priority: unsafe { entry.ioprio.ioprio },
       // SAFETY: see above.
       offset: unsafe { entry.off_or_addr2.off },
+      // SAFETY: see above.
+      second: unsafe { entry.off_or_addr2.addr2 }.ptr.cast(),
       // SAFETY: see above.
       address: unsafe { entry.addr_or_splice_off_in.splice_off_in },
       // SAFETY: see above.

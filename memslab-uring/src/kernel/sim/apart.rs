@@ -217,4 +217,16 @@ impl Kernel for Apart {
   fn now(&self) -> u64 {
     unreachable!("nobody waits here")
   }
+
+  fn page_size(&self) -> usize {
+    unreachable!("no buffer is lent here")
+  }
+
+  fn is_tcp(&self, _fd: &()) -> bool {
+    unreachable!("no socket is here")
+  }
+
+  unsafe fn own(&self, _number: RawFd) {
+    unreachable!("no descriptor is made here")
+  }
 }

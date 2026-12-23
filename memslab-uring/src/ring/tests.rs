@@ -3,12 +3,16 @@
 #![cfg(not(any(miri, memslab_msan)))]
 
 use std::{
+  collections::VecDeque,
+  io::Write,
+  net::{TcpListener, TcpStream},
   os::fd::{AsRawFd, OwnedFd},
+  os::unix::net::UnixStream,
   thread,
   time::Instant,
 };
 
-use memslab::PoolConfig;
+use memslab::{ClassSpec, PoolConfig};
 use rustix::{
   io::{Errno, read},
   net::{AddressFamily, SocketFlags, SocketType, socketpair},
@@ -17,8 +21,27 @@ use rustix::{
 use super::*;
 
 fn ring(ops: u32, sockets: u32) -> Ring {
-  let pool = LocalSlabPool::new(PoolConfig::new()).unwrap();
-  Ring::new(&RingConfig::new(ops, sockets), &pool).unwrap()
+  Ring::new(&RingConfig::new(ops, sockets), &pool(16)).unwrap()
+}
+
+/// A pool with one size class.
+fn pool(slots: u16) -> LocalSlabPool {
+  let config = PoolConfig::new().with_classes(&[ClassSpec::at_least(1, slots)]);
+  LocalSlabPool::new(config).unwrap()
+}
+
+fn class(pool: &LocalSlabPool) -> SizeClass {
+  pool.classes().next().unwrap().0
+}
+
+/// Waits for the next event.
+fn next(ring: &mut Ring) -> Event {
+  loop {
+    if let Some(event) = ring.next_event() {
+      return event;
+    }
+    ring.turn(Wait::forever()).unwrap();
+  }
 }
 
 fn stream() -> (OwnedFd, OwnedFd) {
@@ -118,12 +141,191 @@ fn a_handle_names_nothing_in_another_ring() {
   assert_eq!(sockets[0].key, sockets[1].key);
   assert!(rings[0].descriptor(sockets[1]).is_none());
   assert_eq!(rings[0].close(sockets[1], 0), Err(UnknownSocket));
+  let class = class(&pool(1));
+  let unknown = Err(SubmitError::UnknownSocket);
+  assert_eq!(rings[0].recv(sockets[1], class, 0), unknown);
+  assert_eq!(rings[0].accept(sockets[1], 0), unknown);
   assert!(rings[0].descriptor(sockets[0]).is_some());
   let op = OpId {
     ring: sockets[1].ring,
     key: sockets[1].key,
   };
   assert!(!rings[0].cancel(op) && !rings[1].cancel(op));
+}
+
+/// A connection from the accept to the end, over TCP.
+#[test]
+fn a_server_accepts_and_receives() {
+  let pool = pool(4);
+  let class = class(&pool);
+  let mut ring = Ring::new(&RingConfig::new(8, 4).with_rx(2), &pool).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let address = listener.local_addr().unwrap();
+  let listener = ring.adopt(listener.into()).unwrap();
+  let accept = ring.accept(listener, 1).unwrap();
+  let mut peer = TcpStream::connect(address).unwrap();
+  let Event::Accepted { token: 1, result } = next(&mut ring) else {
+    panic!("not a connection");
+  };
+  let (socket, from) = result.unwrap();
+  assert_eq!(from, Some(peer.local_addr().unwrap()));
+  assert!(!ring.cancel(accept), "it is over");
+
+  let receive = ring.recv(socket, class, 2).unwrap();
+  let refused = ring.recv(socket, class, 3).unwrap_err();
+  assert_eq!(refused, SubmitError::RecvInFlight);
+  let mut got = Vec::new();
+  for part in ["some bytes", ", and more", ", and the rest"] {
+    peer.write_all(part.as_bytes()).unwrap();
+    let Event::Received { token: 2, mut buf } = next(&mut ring) else {
+      panic!("not bytes");
+    };
+    buf.data_mut().make_ascii_uppercase();
+    got.extend_from_slice(buf.data());
+    ring.recycle(buf);
+  }
+  assert_eq!(got, b"SOME BYTES, AND MORE, AND THE REST");
+  peer.write_all(b"kept").unwrap();
+  let Event::Received { buf, .. } = next(&mut ring) else {
+    panic!("not bytes");
+  };
+  let kept = buf.into_lease();
+  drop(peer);
+  let ended = next(&mut ring);
+  let eof = RecvEnd::Eof;
+  assert!(matches!(ended, Event::RecvEnded { token: 2, why } if why == eof));
+  assert!(!ring.cancel(receive), "it is over");
+  let stats = ring.stats();
+  assert_eq!((stats.waiting, stats.doubtful, stats.strays), (0, 0, 0));
+  ring.finish(SECOND).unwrap();
+  // The lease outlives the ring, and everything else is back.
+  assert_eq!(kept.data(), b"kept");
+  assert_eq!(pool.stats(class).unwrap().free(), 3);
+}
+
+#[test]
+fn a_class_that_the_pool_does_not_have_is_refused() {
+  let classes = [ClassSpec::at_least(1, 1), ClassSpec::at_least(8192, 1)];
+  let larger = LocalSlabPool::new(PoolConfig::new().with_classes(&classes)).unwrap();
+  let (second, _) = larger.classes().nth(1).unwrap();
+  let mut ring = ring(1, 1);
+  let (near, _far) = stream();
+  let socket = ring.adopt(near).unwrap();
+  let refused = ring.recv(socket, second, 0).unwrap_err();
+  assert_eq!(refused, SubmitError::UnknownClass);
+}
+
+/// A buffer that another ring has received goes back to its own pool.
+#[test]
+fn a_buffer_from_another_ring_is_not_lent() {
+  let pools = [pool(3), pool(3)];
+  let mut rings =
+    [0, 1].map(|which| Ring::new(&RingConfig::new(1, 1).with_rx(2), &pools[which]).unwrap());
+  let (near, mut far) = UnixStream::pair().unwrap();
+  let socket = rings[0].adopt(near.into()).unwrap();
+  rings[0].recv(socket, class(&pools[0]), 0).unwrap();
+  far.write_all(b"x").unwrap();
+  let Event::Received { buf, .. } = next(&mut rings[0]) else {
+    panic!("not bytes");
+  };
+  rings[1].turn(Wait::now()).unwrap();
+  let free = |which: usize| {
+    let pool: &LocalSlabPool = &pools[which];
+    pool.stats(class(pool)).unwrap().free()
+  };
+  assert_eq!([free(0), free(1)], [1, 1]);
+  rings[1].recycle(buf);
+  assert_eq!([free(0), free(1)], [2, 1]);
+  assert_eq!([rings[0].stats().lent, rings[1].stats().lent], [1, 2]);
+}
+
+/// The byte `at` of what connection `number` sends.
+fn byte(number: usize, at: usize) -> u8 {
+  (at * 31 + at / 256 * 7 + number * 101) as u8
+}
+
+/// Another thread sends as fast as it can, over more connections than there are
+/// buffers, while some buffers are kept for a while. Every byte arrives in its
+/// place, no buffer changes while somebody has it, and every end is found. Every
+/// second connection is TCP, and the others are Unix sockets.
+#[test]
+fn everything_arrives_while_buffers_are_scarce() {
+  const PEERS: usize = 24;
+  const EACH: usize = 60_000;
+  let pool = pool(6);
+  let class = class(&pool);
+  let config = RingConfig::new(2 * PEERS as u32, PEERS as u32).with_rx(4);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let mut peers = Vec::new();
+  for number in 0..PEERS {
+    let (near, far): (OwnedFd, Box<dyn Write + Send>) = if number % 2 == 0 {
+      let (near, far) = UnixStream::pair().unwrap();
+      (near.into(), Box::new(far))
+    } else {
+      let far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+      (listener.accept().unwrap().0.into(), Box::new(far))
+    };
+    let socket = ring.adopt(near).unwrap();
+    ring.recv(socket, class, number as u64).unwrap();
+    peers.push(far);
+  }
+  let sender = thread::spawn(move || {
+    let (mut sent, mut round) = ([0; PEERS], 0);
+    while sent.iter().any(|&sent| sent < EACH) {
+      for (number, peer) in peers.iter_mut().enumerate() {
+        let len = (1 + (round * 977 + number * 131) % 9000).min(EACH - sent[number]);
+        let bytes: Vec<u8> = (sent[number]..sent[number] + len)
+          .map(|at| byte(number, at))
+          .collect();
+        peer.write_all(&bytes).unwrap();
+        sent[number] += len;
+      }
+      round += 1;
+    }
+  });
+
+  let (mut got, mut ended) = ([0; PEERS], 0);
+  let mut held: VecDeque<(usize, usize, RxBuf)> = VecDeque::new();
+  let right = |number: usize, from: usize, buf: &RxBuf| {
+    let mut places = (from..).zip(buf.data());
+    places.all(|(at, &found)| found == byte(number, at))
+  };
+  let mut most_waiting = 0;
+  while ended < PEERS {
+    match next(&mut ring) {
+      Event::Received { token, buf } => {
+        let number = token as usize;
+        assert!(right(number, got[number], &buf), "bytes in a wrong place");
+        let from = got[number];
+        got[number] += buf.data().len();
+        held.push_back((number, from, buf));
+      }
+      Event::RecvEnded { why, .. } => {
+        assert_eq!(why, RecvEnd::Eof);
+        ended += 1;
+      }
+      other => panic!("nobody has asked for that: {other:?}"),
+    }
+    most_waiting = most_waiting.max(ring.stats().waiting);
+    while held.len() > 3 {
+      let (number, from, buf) = held.pop_front().unwrap();
+      assert!(right(number, from, &buf), "a buffer has changed");
+      match from % 3 {
+        0 => drop(buf),
+        1 => drop(buf.into_lease()),
+        _ => ring.recycle(buf),
+      }
+    }
+  }
+  sender.join().unwrap();
+  assert_eq!(got, [EACH; PEERS]);
+  assert!(most_waiting > 0, "the buffers were not scarce");
+  let stats = ring.stats();
+  assert_eq!((stats.strays, stats.doubtful, stats.waiting), (0, 0, 0));
+  held.clear();
+  ring.finish(SECOND).unwrap();
+  assert_eq!(pool.stats(class).unwrap().free(), 6);
 }
 
 #[test]
