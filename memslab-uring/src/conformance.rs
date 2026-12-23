@@ -942,7 +942,8 @@ ring_scripts! {
     stage.events();
   }
 
-  /// A wake from another thread while the ring waits, and one before it does.
+  /// A wake from another thread while the ring waits, one before it does, and
+  /// one in a wait for more, which ends with its time.
   fn ring_wake(stage, 8) {
     let counter = Arc::clone(stage.ring().counter());
     let soon = stage.world.signal_soon(&counter);
@@ -954,6 +955,9 @@ ring_scripts! {
     stage.turn(Wait::forever());
     stage.events();
     stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    stage.world.signal(&counter);
+    stage.turn(Wait::batch(2, BRIEFLY));
     stage.events();
   }
 
@@ -976,7 +980,7 @@ ring_scripts! {
     }
     stage.turn(Wait::now());
     stage.world.send(&far, b"x");
-    stage.turn(Wait::now().at_least(50));
+    stage.turn(Wait::batch(50, Duration::ZERO));
     stage.count_events();
     for _ in 0..16 {
       stage.turn(Wait::now());

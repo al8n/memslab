@@ -272,6 +272,24 @@ fn a_wake_ends_a_wait_and_is_reported_once() {
   assert_eq!(events(&mut ring), NOTHING);
 }
 
+/// A wake is one completion, so it does not end a wait for two before its time.
+#[test]
+fn a_batch_ends_with_its_count_or_with_its_time() {
+  let (sim, mut ring) = ring(2);
+  let within = Duration::from_millis(5);
+  let counter = Arc::clone(ring.counter());
+  sim.signal_soon(&counter);
+  ring.turn(Wait::batch(2, within)).unwrap();
+  assert_eq!(sim.now(), 5_000_000);
+  assert_eq!(events(&mut ring), ["woken"]);
+  for token in 0..2 {
+    start(&mut ring, Work::Nop, None, token);
+  }
+  ring.turn(Wait::batch(2, within)).unwrap();
+  assert_eq!(sim.now(), 5_000_000);
+  assert_eq!(events(&mut ring), ["0=0", "1=0"]);
+}
+
 /// Somebody leaves more work, and wakes the ring again, after the ring was told
 /// of the first wake and before it waits again.
 #[test]
@@ -294,10 +312,14 @@ fn a_turn_makes_one_call_and_one_for_each_full_queue() {
   let calls = |sim: &Sim| sim.calls(Call::Enter);
   turn(&mut ring);
   assert_eq!(calls(&sim), 1);
-  // Nothing to hand over, and nothing to collect.
-  for _ in 0..5 {
-    turn(&mut ring);
-    ring.turn(Wait::now().at_least(9)).unwrap();
+  // Nothing to hand over, nothing to collect, and no time to wait.
+  for wait in [
+    Wait::now(),
+    Wait::up_to(Duration::ZERO),
+    Wait::batch(9, Duration::ZERO),
+    Wait::batch(0, Duration::MAX),
+  ] {
+    ring.turn(wait).unwrap();
   }
   assert_eq!(calls(&sim), 1);
   for (count, more) in [(1, 1), (8, 1), (9, 2), (32, 4), (33, 5)] {
