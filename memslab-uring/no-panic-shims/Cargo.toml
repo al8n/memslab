@@ -1,0 +1,18 @@
+[package]
+name = "uring-no-panic-shims"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Link-time proof that memslab-uring's ring has no panic path. Never published."
+
+[features]
+# MUST-FAIL by design: adds `shim_lie`, a shim with a reachable panic, so a
+# release build has to fail to LINK, naming it. It is the check that the other
+# shims' proof is not vacuous; CI requires the failure.
+lie = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+memslab = { path = "../..", default-features = false, features = ["std"] }
+memslab-uring = { path = ".." }
+no-panic = "0.1"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net"] }

@@ -82,11 +82,12 @@ undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
 # The members: `memslab-uring/`, the ring over these pools, a crate of its own;
-# and two that are never published, `no-panic-shims/`, the `#[no_panic]` shims
-# that CI's `no-panic` job links in release, and `bench/`, the bench harness.
+# and three that are never published: `no-panic-shims/`, the `#[no_panic]` shims
+# that CI's `no-panic` job links in release, `memslab-uring/no-panic-shims/`,
+# those of the ring, and `bench/`, the bench harness.
 # Members, so `cargo fmt --all` formats them and they share the lock file and the
 # target directory. A command at the root without `-p` or `--workspace` still
 # selects memslab alone, and `cargo package` leaves the members' directories out
 # of memslab's archive.
 [workspace]
-members = ["memslab-uring", "no-panic-shims", "bench"]
+members = ["memslab-uring", "memslab-uring/no-panic-shims", "no-panic-shims", "bench"]

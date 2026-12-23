@@ -2,14 +2,17 @@
 """Hold memslab's source to its unsafe-code policy, by reading it.
 
 Run with `python3 ci/unsafe_check.py` from `.github/workflows/ci.yml`'s
-`unsafe-check` job. `--selftest` holds the reader to sources and trees written
-by hand, and builds nothing.
+`unsafe-check` job. `--crate memslab-uring --workflow
+.github/workflows/uring.yml`, from that workflow, holds the other crate to it,
+with an allowlist and fuzz targets of its own. `--selftest` holds the reader to
+sources and trees written by hand, and builds nothing.
 
 Ported from al8n/fulmar, `xtask/src/unsafe_check.rs` at `3410509`: the policy
 of its module doc (lines 1-60) and its constants (lines 75-107). memslab
 changed:
 
-- One crate. The root is `src/lib.rs`, and no `cargo metadata` is read.
+- One crate in each run. Its root is `src/lib.rs`, and no `cargo metadata` is
+  read.
 - The allowlist, `ci/unsafe_allowlist.txt`, names one module path per line,
   written `a::b` from the crate root, with no crate column.
 - The fuzz rule reads the one cargo-fuzz workspace, `fuzz/`, and the job
@@ -71,7 +74,7 @@ from pathlib import Path
 # The repository: this script lives in its `ci/` directory.
 REPO = Path(__file__).resolve().parent.parent
 
-# The crate root, and the allowlist, relative to the repository.
+# The crate root, and the allowlist, relative to the crate.
 CRATE_ROOT = Path("src") / "lib.rs"
 ALLOWLIST = Path("ci") / "unsafe_allowlist.txt"
 
@@ -849,11 +852,12 @@ def fuzz_targets(manifest: str) -> list[str]:
     ]
 
 
-def fuzz_rule(repo: Path) -> tuple[list[str], int]:
-    """The fuzz rule's failures for the repository at `repo`, and how many
-    declared targets have a source."""
+def fuzz_rule(repo: Path, crate: str = ".", workflow_path: Path = WORKFLOW) -> tuple[list[str], int]:
+    """The fuzz rule's failures for the crate in the directory `crate` of the
+    repository at `repo`, and how many declared targets have a source."""
     failures: list[str] = []
-    fuzz = repo / FUZZ_DIR
+    fuzz_dir = (Path(crate) / FUZZ_DIR).as_posix()
+    fuzz = repo / fuzz_dir
     manifest = fuzz / "Cargo.toml"
     try:
         declared = fuzz_targets(manifest.read_text(encoding="utf-8"))
@@ -862,18 +866,18 @@ def fuzz_rule(repo: Path) -> tuple[list[str], int]:
     present = sum(1 for path in declared if (fuzz / path).is_file())
     if present == 0:
         failures.append(
-            f"a module is allowlisted, and {FUZZ_DIR}/Cargo.toml declares no `[[bin]]` whose "
+            f"a module is allowlisted, and {fuzz_dir}/Cargo.toml declares no `[[bin]]` whose "
             "`path` exists.\n  A crate with `unsafe` in it is fuzzed under AddressSanitizer; "
             "give it targets in the change that lists the module."
         )
     try:
-        workflow = (repo / WORKFLOW).read_text(encoding="utf-8")
+        workflow = (repo / workflow_path).read_text(encoding="utf-8")
     except OSError:
         workflow = ""
-    if FUZZ_DIR not in fuzzed_dirs(workflow, FUZZ_JOB):
+    if fuzz_dir not in fuzzed_dirs(workflow, FUZZ_JOB):
         failures.append(
-            f"a module is allowlisted, and no step of {WORKFLOW.as_posix()}'s `{FUZZ_JOB}` job "
-            f"has `working-directory: {FUZZ_DIR}` and runs `cargo fuzz run`.\n  Targets that "
+            f"a module is allowlisted, and no step of {workflow_path.as_posix()}'s `{FUZZ_JOB}` "
+            f"job has `working-directory: {fuzz_dir}` and runs `cargo fuzz run`.\n  Targets that "
             "no job runs fuzz nothing."
         )
     return failures, present
@@ -1232,10 +1236,22 @@ def main() -> int:
     parser.add_argument(
         "--selftest", action="store_true", help="hold the reader to hand-written cases instead"
     )
-    if parser.parse_args().selftest:
+    parser.add_argument(
+        "--crate", default=".", metavar="DIR", help="the crate's directory, instead of the root"
+    )
+    parser.add_argument(
+        "--workflow",
+        default=WORKFLOW,
+        type=Path,
+        metavar="PATH",
+        help="the workflow that runs the crate's fuzz targets",
+    )
+    args = parser.parse_args()
+    if args.selftest:
         return selftest()
-    allowlist = (REPO / ALLOWLIST).read_text(encoding="utf-8")
-    failures, entries, walked = check(REPO, allowlist)
+    crate = REPO / args.crate
+    allowlist = (crate / ALLOWLIST).read_text(encoding="utf-8")
+    failures, entries, walked = check(crate, allowlist)
     if walked is not None:
         print(
             f"read {len(walked.reached)} file(s) from {CRATE_ROOT.as_posix()}, and "
@@ -1243,11 +1259,11 @@ def main() -> int:
             f"{len(walked.lowered)} attribute(s) lower `unsafe_code`"
         )
     if entries:
-        fuzz_failures, targets = fuzz_rule(REPO)
+        fuzz_failures, targets = fuzz_rule(REPO, args.crate, args.workflow)
         failures.extend(fuzz_failures)
         print(
-            f"fuzz rule: {targets} cargo-fuzz target(s) in {FUZZ_DIR}/Cargo.toml, for the "
-            f"`{FUZZ_JOB}` job"
+            f"fuzz rule: {targets} cargo-fuzz target(s) in {args.crate}/{FUZZ_DIR}/Cargo.toml, "
+            f"for the `{FUZZ_JOB}` job of {args.workflow}"
         )
     if failures:
         print(f"\n**unsafe policy check failed:** {len(failures)} problem(s)\n")
