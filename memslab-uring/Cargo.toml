@@ -1,0 +1,49 @@
+[package]
+name = "memslab-uring"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/al8n/memslab"
+documentation = "https://docs.rs/memslab-uring"
+readme = "README.md"
+description = "An io_uring ring for one thread, which holds every buffer for as long as the kernel may touch it."
+keywords = ["io-uring", "linux", "buffer-pool", "thread-per-core", "async-io"]
+categories = ["asynchronous", "network-programming", "memory-management", "os::linux-apis"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+# Not before the ring can receive and send.
+publish = false
+
+# io_uring exists on Linux only. Elsewhere the crate is empty, and needs nothing.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "io_uring", "mm", "thread"] }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["event", "net", "system"] }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+single_use_lifetimes = "warn"
+# Every `unsafe` operation sits in an `unsafe` block of its own, even inside an
+# `unsafe fn`, and every block states its proof (`[lints.clippy]` below).
+unsafe_op_in_unsafe_fn = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = [
+  # The simulated kernel outside the unit tests, for the fuzz targets.
+  'cfg(memslab_uring_sim)',
+  # A test-only defect that CI's race detectors must each report: the tail of
+  # the submission queue is stored without release. Unset in every shipped
+  # build.
+  'cfg(memslab_uring_canary_tail)',
+  # MemorySanitizer runs the tests. It cannot see what a system call writes, so
+  # the ones over the real kernel are left out.
+  'cfg(memslab_msan)',
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

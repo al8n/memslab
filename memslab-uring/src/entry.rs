@@ -1,0 +1,83 @@
+//! The submission entries, one function for each kind.
+//!
+//! Every entry starts from zero and is written whole. The queue's memory still
+//! holds the entry that lay there a lap before, and a field left over from it
+//! could name another connection's file.
+
+use std::os::fd::RawFd;
+
+use rustix::{
+  event::PollFlags,
+  io_uring::{
+    IoringAsyncCancelFlags, IoringOp, addr_or_splice_off_in_union, io_uring_sqe,
+    io_uring_user_data, op_flags_union,
+  },
+};
+
+/// What an entry needs whatever it does: its operation, and the number that its
+/// completions carry.
+#[inline]
+fn blank(op: IoringOp, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    opcode: op,
+    user_data: io_uring_user_data::from_u64(user_data),
+    ..io_uring_sqe::default()
+  }
+}
+
+/// Completes once, when `fd` is ready for one of `events`, or at once if it is
+/// ready already. The kernel holds the file open until then.
+#[inline]
+pub(crate) fn poll(fd: RawFd, events: PollFlags, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    fd,
+    op_flags: op_flags_union {
+      poll32_events: poll_mask(events),
+    },
+    ..blank(IoringOp::PollAdd, user_data)
+  }
+}
+
+/// `events` as the 32-bit field takes them: with the two halves swapped on a
+/// big-endian machine, where the field's old 16-bit form lay in its other half.
+#[inline]
+const fn poll_mask(events: PollFlags) -> u32 {
+  // The bits have another integer type where rustix goes through libc: 16 bits
+  // as well, but with a sign, which must not spread into the upper half.
+  let mask: u16 = events.bits() as _;
+  let mask = mask as u32;
+  if cfg!(target_endian = "big") {
+    mask.rotate_left(16)
+  } else {
+    mask
+  }
+}
+
+/// Cancels the one operation whose entry carries `target`.
+#[inline]
+pub(crate) fn cancel(target: u64, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    addr_or_splice_off_in: addr_or_splice_off_in_union {
+      user_data: io_uring_user_data::from_u64(target),
+    },
+    ..blank(IoringOp::AsyncCancel, user_data)
+  }
+}
+
+/// Cancels every operation of the instance.
+#[inline]
+pub(crate) fn cancel_all(user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    op_flags: op_flags_union {
+      cancel_flags: IoringAsyncCancelFlags::ANY,
+    },
+    ..blank(IoringOp::AsyncCancel, user_data)
+  }
+}
+
+/// Does nothing, and completes at once.
+#[cfg(any(test, memslab_uring_sim))]
+#[inline]
+pub(crate) fn nop(user_data: u64) -> io_uring_sqe {
+  blank(IoringOp::Nop, user_data)
+}
