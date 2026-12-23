@@ -29,14 +29,14 @@ use core::{
 
 use rustix::{
   io::Errno,
-  io_uring::{IoringCqeFlags, IoringSqFlags, io_uring_cqe, io_uring_sqe},
+  io_uring::{IORING_CQE_BUFFER_SHIFT, IoringCqeFlags, IoringSqFlags, io_uring_cqe, io_uring_sqe},
 };
 
 /// How the ring publishes the entries that it has written.
 ///
 /// The tail is what makes them visible, so nothing else orders their bytes
 /// before it: the kernel may look at the queue from another processor.
-const PUBLISH: Ordering = if cfg!(memslab_uring_canary_tail) {
+pub(crate) const PUBLISH: Ordering = if cfg!(memslab_uring_canary_tail) {
   Ordering::Relaxed
 } else {
   Ordering::Release
@@ -199,7 +199,7 @@ impl Completion {
   }
 
   /// The number that the kernel has sent as the operation's result.
-  #[cfg(test)]
+  #[cfg(any(test, memslab_uring_sim))]
   pub(crate) const fn result(&self) -> i32 {
     self.result
   }
@@ -224,6 +224,23 @@ impl Completion {
   #[inline]
   pub(crate) const fn flags(&self) -> IoringCqeFlags {
     IoringCqeFlags::from_bits_retain(self.flags)
+  }
+
+  /// Whether the entry is over: no other completion of it comes.
+  #[inline]
+  pub(crate) const fn is_last(&self) -> bool {
+    !self.flags().contains(IoringCqeFlags::MORE)
+  }
+
+  /// The number of the receive buffer that the kernel has used, if it has used
+  /// one. It lies in the upper half of the flags.
+  #[inline]
+  pub(crate) const fn buffer(&self) -> Option<u16> {
+    if self.flags().contains(IoringCqeFlags::BUFFER) {
+      Some((self.flags >> IORING_CQE_BUFFER_SHIFT) as u16)
+    } else {
+      None
+    }
   }
 }
 
@@ -312,9 +329,9 @@ impl Completions {
     self.head.store(self.read, Ordering::Release);
   }
 
-  /// The numbers of the completions that wait to be read.
+  /// The completions that wait to be read.
   #[cfg(any(test, memslab_uring_sim))]
-  pub(crate) fn numbers(&self) -> Vec<u64> {
+  pub(crate) fn unread(&self) -> Vec<Completion> {
     let index = |place: u32| (place & self.len.wrapping_sub(1)) as usize;
     (0..self.waiting())
       .map(|behind| {
@@ -322,7 +339,7 @@ impl Completions {
         let place = unsafe { self.entries.add(index(self.read.wrapping_add(behind))) };
         // SAFETY: as in `pop`: the entry lies before a tail that was loaded with
         // acquire, and behind the head.
-        unsafe { place.read() }.user_data
+        unsafe { place.read() }
       })
       .collect()
   }
