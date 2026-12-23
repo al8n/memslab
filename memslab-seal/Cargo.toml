@@ -1,0 +1,24 @@
+[package]
+name = "memslab-seal"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/al8n/memslab"
+documentation = "https://docs.rs/memslab-seal"
+readme = "README.md"
+description = "A global allocator that a thread can seal: from then on an allocation there ends the process, or is counted."
+keywords = ["allocator", "allocation", "real-time", "latency", "thread-per-core"]
+categories = ["memory-management", "development-tools::testing"]
+include = ["src/**/*.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+# Its name is not settled.
+publish = false
+
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+single_use_lifetimes = "warn"
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
