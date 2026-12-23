@@ -1,0 +1,6 @@
+# Changelog
+
+## Unreleased
+
+- The setup of an io_uring instance: its flags, its queues in shared memory, and typed errors for a kernel that is too old, lacks something, or forbids it (`SetupError`).
+- The conformance suite: the same scripts run over the simulated kernel of the tests and over real kernels, and their traces are compared.
