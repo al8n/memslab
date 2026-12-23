@@ -28,6 +28,18 @@ mod ring;
 mod sockets;
 mod table;
 
+// A capsule: the fields that the kernel writes the addresses of peers to.
+#[allow(unsafe_code)]
+mod addresses;
+
+// A capsule: the memory in which buffers are lent to the kernel.
+#[allow(unsafe_code)]
+mod buffers;
+
+// A capsule: the receive buffers that the kernel has.
+#[allow(unsafe_code)]
+mod groups;
+
 // A capsule: the ring's own logic, which vouches for what each entry names.
 #[allow(unsafe_code)]
 mod driver;
@@ -50,9 +62,11 @@ mod conformance;
 
 pub use config::{ResolvedRing, RingConfig};
 pub use error::{
-  DescriptorLimit, Need, OutOfMemory, Refused, RingConfigError, SetupError, Step, SubmitError,
-  SystemRefused, TooManyCompletions, TurnError, UnknownSocket,
+  DescriptorLimit, Need, OsError, OutOfMemory, Refused, RingConfigError, SetupError, Step,
+  SubmitError, SystemRefused, TooManyCompletions, TurnError, UnknownSocket,
 };
+pub use ring::{Event, OpId, RecvEnd, Ring, RingStats, RxBuf, Socket, Unfinished, Wait, Waker};
+
 /// Runs a ring over the simulated kernel through what `bytes` say. For the fuzz
 /// target.
 #[cfg(memslab_uring_sim)]
@@ -60,6 +74,3 @@ pub use error::{
 pub fn __run_model(bytes: &[u8]) {
   driver::model::run(bytes);
 }
-
-pub use ring::{Event, OpId, Ring, RingStats, Socket, Unfinished, Wait, Waker};
-pub use rustix::io::Errno;

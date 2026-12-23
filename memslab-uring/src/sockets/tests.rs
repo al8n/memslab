@@ -14,10 +14,10 @@ fn is_open(fd: &Fd) -> bool {
 fn a_full_table_gives_the_descriptor_back() {
   let mut table = SocketTable::new(2).unwrap();
   let fds = [(); 3].map(|()| Fd::new(()));
-  let first = table.adopt(Rc::clone(&fds[0])).unwrap();
-  let second = table.adopt(Rc::clone(&fds[1])).unwrap();
+  let first = table.adopt(Rc::clone(&fds[0]), false).unwrap();
+  let second = table.adopt(Rc::clone(&fds[1]), false).unwrap();
   assert_ne!(first, second);
-  let back = table.adopt(Rc::clone(&fds[2])).unwrap_err();
+  let back = table.adopt(Rc::clone(&fds[2]), false).unwrap_err();
   assert!(Rc::ptr_eq(&back, &fds[2]));
   assert!(Rc::ptr_eq(table.descriptor(first).unwrap(), &fds[0]));
 }
@@ -26,7 +26,7 @@ fn a_full_table_gives_the_descriptor_back() {
 fn a_close_waits_for_the_entries_and_then_for_the_operations() {
   let mut table = SocketTable::new(1).unwrap();
   let fd = Fd::new(());
-  let socket = table.adopt(Rc::clone(&fd)).unwrap();
+  let socket = table.adopt(Rc::clone(&fd), false).unwrap();
   // One operation, which the socket's list stands for here.
   let mut links = [Link::NONE];
   let ops = table.ops_of(socket).unwrap();
@@ -49,12 +49,12 @@ fn a_close_waits_for_the_entries_and_then_for_the_operations() {
   table.go_on_closing(0);
   assert!(table.has_closed());
   // Nobody has the place before the event was read.
-  assert!(table.adopt(Rc::clone(&fd)).is_err());
+  assert!(table.adopt(Rc::clone(&fd), false).is_err());
   assert_eq!(table.next_closed(), Some(9));
   assert_eq!(table.next_closed(), None);
 
-  let next = table.adopt(Rc::clone(&fd)).unwrap();
-  assert_eq!((next.index, next.generation), (0, 1));
+  let next = table.adopt(Rc::clone(&fd), false).unwrap();
+  assert_eq!(next, socket.next());
   assert!(table.descriptor(socket).is_none());
 }
 
@@ -62,7 +62,7 @@ fn a_close_waits_for_the_entries_and_then_for_the_operations() {
 fn an_open_socket_is_not_closed_by_the_way() {
   let mut table = SocketTable::new(1).unwrap();
   let fd = Fd::new(());
-  let socket = table.adopt(Rc::clone(&fd)).unwrap();
+  let socket = table.adopt(Rc::clone(&fd), false).unwrap();
   table.go_on_closing(0);
   table.go_on_closing(7);
   assert!(is_open(&fd) && !table.has_closed());
@@ -72,11 +72,69 @@ fn an_open_socket_is_not_closed_by_the_way() {
 #[test]
 fn sockets_are_reported_in_the_order_in_which_they_closed() {
   let mut table = SocketTable::new(3).unwrap();
-  let keys = [(); 3].map(|()| table.adopt(Fd::new(())).unwrap());
+  let keys = [(); 3].map(|()| table.adopt(Fd::new(()), false).unwrap());
   for (socket, token) in [(keys[2], 2), (keys[0], 0), (keys[1], 1)] {
     table.close(socket, token).unwrap();
-    table.go_on_closing(socket.index);
+    table.go_on_closing(socket.index());
   }
   let order = [(); 4].map(|()| table.next_closed());
   assert_eq!(order, [Some(2), Some(0), Some(1), None]);
+}
+
+#[test]
+fn a_place_is_kept_for_a_connection_that_is_to_come() {
+  let mut table = SocketTable::new(2).unwrap();
+  let fds = [(); 2].map(|()| Fd::new(()));
+  let first = table.reserve().unwrap();
+  let second = table.reserve().unwrap();
+  assert_eq!(table.reserve(), None);
+  assert!(table.adopt(Rc::clone(&fds[0]), false).is_err());
+  // There is no socket in it yet, whatever a handle says.
+  let early = Key::first(first);
+  assert!(table.descriptor(early).is_none() && table.ops_of(early).is_none());
+  assert!(table.receives(early).is_none() && table.close(early, 0).is_none());
+
+  let socket = table.settle(first, Rc::clone(&fds[0]), false).unwrap();
+  assert!(Rc::ptr_eq(table.descriptor(socket).unwrap(), &fds[0]));
+  // The place is taken now, and nobody can have it again or give it up.
+  assert!(table.settle(first, Rc::clone(&fds[1]), false).is_err());
+  table.give_up(first);
+  assert!(table.descriptor(socket).is_some());
+
+  table.give_up(second);
+  table.give_up(second);
+  table.give_up(9);
+  assert!(table.settle(second, Rc::clone(&fds[1]), false).is_err());
+  assert!(table.settle(9, Rc::clone(&fds[1]), false).is_err());
+  assert!(table.adopt(Rc::clone(&fds[1]), false).is_ok());
+  assert_eq!(table.reserve(), None);
+}
+
+#[test]
+fn a_new_socket_does_not_receive() {
+  let mut table = SocketTable::new(1).unwrap();
+  let socket = table.adopt(Fd::new(()), false).unwrap();
+  assert_eq!(table.receives(socket), Some(false));
+  table.set_receives(0, true);
+  table.set_receives(1, true);
+  assert_eq!(table.receives(socket), Some(true));
+  table.close(socket, 0).unwrap();
+  assert_eq!(table.receives(socket), None);
+  table.go_on_closing(0);
+  table.next_closed().unwrap();
+  let next = table.adopt(Fd::new(()), false).unwrap();
+  assert_eq!(table.receives(next), Some(false));
+}
+
+/// The next tenant of a place says anew what it is.
+#[test]
+fn a_socket_is_tcp_or_not() {
+  let mut table = SocketTable::new(1).unwrap();
+  for tcp in [true, false, true] {
+    let socket = table.adopt(Fd::new(()), tcp).unwrap();
+    assert_eq!((table.is_tcp(0), table.is_tcp(1)), (tcp, false));
+    table.close(socket, 0).unwrap();
+    table.go_on_closing(0);
+    table.next_closed().unwrap();
+  }
 }

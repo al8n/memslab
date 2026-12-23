@@ -2,6 +2,7 @@
 
 use core::{
   marker::PhantomData,
+  net::SocketAddr,
   sync::atomic::{AtomicU32, Ordering},
   time::Duration,
 };
@@ -10,13 +11,13 @@ use std::{
   sync::Arc,
 };
 
-use memslab::LocalSlabPool;
+use memslab::{LocalSlabPool, SizeClass, SlabLease};
 use rustix::io::write;
 
 use crate::{
   config::RingConfig,
   driver::{Driver, Happened},
-  error::{Refused, SetupError, SubmitError, TurnError, UnknownSocket},
+  error::{OsError, Refused, SetupError, SubmitError, TurnError, UnknownSocket},
   kernel::linux::Linux,
   ops::Key,
 };
@@ -107,23 +108,90 @@ impl Wait {
   }
 }
 
-impl OpId {
-  /// Names the operation that has the place of `socket`. For the proof that a
-  /// cancel cannot panic, as long as nothing else makes a name.
-  #[doc(hidden)]
+/// Received bytes, in a slot of the receive pool.
+///
+/// Whoever has it can read the bytes, change them in place, and keep them for as
+/// long as they like. Afterwards the slot goes one of three ways:
+///
+/// - [`Ring::recycle`] gives it back to the kernel. That is the fast way, on
+///   which the pool has no part.
+/// - Dropped, it goes back to the pool. The ring's next turn lends the kernel a
+///   free slot instead.
+/// - [`into_lease`](Self::into_lease) makes it a lease like any other.
+///
+/// While it is kept, the kernel gets another slot in its place, as long as the
+/// pool has one.
+#[derive(Debug)]
+pub struct RxBuf {
+  lease: SlabLease,
+  /// The number of the ring that has received it.
+  ring: u32,
+}
+
+impl RxBuf {
+  /// The bytes. There is at least one.
   #[inline]
-  pub const fn __at_the_place_of(socket: Socket) -> Self {
-    Self {
-      ring: socket.ring,
-      key: socket.key,
-    }
+  pub fn data(&self) -> &[u8] {
+    self.lease.data()
+  }
+
+  /// The bytes, writable in place.
+  #[inline]
+  pub fn data_mut(&mut self) -> &mut [u8] {
+    self.lease.data_mut()
+  }
+
+  /// The slot, as a lease whose data is the bytes. The ring knows nothing of it
+  /// any more.
+  #[inline]
+  pub fn into_lease(self) -> SlabLease {
+    self.lease
   }
 }
 
+/// Why a receive is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecvEnd {
+  /// The peer has closed its side, and everything that it sent was received.
+  Eof,
+  /// The receive was cancelled, or its socket was closed.
+  Cancelled,
+  /// The connection has failed, or the socket cannot receive.
+  Failed(OsError),
+}
+
 /// Something that has happened to a ring.
+///
+/// Every event of an operation carries the `token` that the operation was given.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
+  /// An [`accept`](Ring::accept) is over.
+  Accepted {
+    /// The number given to the accept.
+    token: u64,
+    /// The connection, which the ring owns, and its peer's address if that is
+    /// one of IPv4 or IPv6. Or why there is no connection.
+    ///
+    /// An accept that was cancelled can still have brought one.
+    result: Result<(Socket, Option<SocketAddr>), OsError>,
+  },
+  /// A [`recv`](Ring::recv) has brought bytes, and goes on. They follow the ones
+  /// that it brought before.
+  Received {
+    /// The number given to the receive.
+    token: u64,
+    /// The bytes.
+    buf: RxBuf,
+  },
+  /// A [`recv`](Ring::recv) is over. This is its last event.
+  RecvEnded {
+    /// The number given to the receive.
+    token: u64,
+    /// Why it is over.
+    why: RecvEnd,
+  },
   /// A socket is closed. Every operation on it had its last event before.
   Closed {
     /// The number given to [`close`](Ring::close).
@@ -159,6 +227,17 @@ pub struct RingStats {
   /// The entries that the kernel has at the moment: those of operations, and a
   /// few of the ring's own.
   pub in_kernel: u32,
+  /// The receive buffers that the kernel can have at the moment, of every size
+  /// class. They are fewer than the ring was made for while the pool has no slot
+  /// left.
+  pub lent: u32,
+  /// The receives that wait at the moment, because the kernel has no buffer for
+  /// them. Nothing is lost: what their peers send stays in the sockets.
+  pub waiting: u32,
+  /// The receive buffers that are out of use until the ring goes: an error has
+  /// named them, and nobody can tell whether the kernel still has them. It hardly
+  /// ever happens.
+  pub doubtful: u32,
   /// The completions that named nothing in flight. Each was ignored. A kernel
   /// that keeps its word sends none.
   pub strays: u64,
@@ -169,19 +248,33 @@ pub struct RingStats {
 /// The ring belongs to the thread that creates it, and cannot leave it.
 ///
 /// ```no_run
+/// use std::net::TcpListener;
+///
 /// use memslab::{LocalSlabPool, PoolConfig};
 /// use memslab_uring::{Event, Ring, RingConfig, Wait};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let pool = LocalSlabPool::new(PoolConfig::new())?;
+/// let class = pool.class_for(16 * 1024).expect("a class of such slots");
 /// let mut ring = Ring::new(&RingConfig::new(1024, 512), &pool)?;
-/// let waker = ring.waker();
-/// std::thread::spawn(move || waker.wake());
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let listener = ring.adopt(listener.into())?;
+/// ring.accept(listener, 0)?;
 /// loop {
 ///   ring.turn(Wait::forever())?;
 ///   while let Some(event) = ring.next_event() {
-///     if let Event::Woken = event {
-///       return Ok(());
+///     match event {
+///       Event::Accepted { result, .. } => {
+///         let (socket, _peer) = result?;
+///         ring.recv(socket, class, 1)?;
+///         ring.accept(listener, 0)?;
+///       }
+///       Event::Received { buf, .. } => {
+///         println!("{} bytes", buf.data().len());
+///         ring.recycle(buf);
+///       }
+///       _ => {}
 ///     }
 ///   }
 /// }
@@ -210,7 +303,10 @@ impl Ring {
   /// Creates a ring on the calling thread, which alone can use it. Everything
   /// that the ring will ever need is allocated here.
   ///
-  /// `rx` is the pool that the receive buffers will come from.
+  /// `rx` is the pool that the receive buffers come from. Each of its size
+  /// classes can be received into, and lends the kernel as many slots as
+  /// [`RingConfig::with_rx`] says, or as many as it has. Other things may use the
+  /// pool too.
   ///
   /// The kernel can run operations on worker threads of its own. No operation of
   /// a ring needs one, so the ring allows at most one of each of the two kinds,
@@ -224,11 +320,9 @@ impl Ring {
   /// configuration does not fit.
   #[inline]
   pub fn new(config: &RingConfig, rx: &LocalSlabPool) -> Result<Self, SetupError> {
-    let sizes = config
-      .resolve(rx.classes().len())
-      .map_err(SetupError::Config)?;
+    let sizes = config.resolve(rx).map_err(SetupError::Config)?;
     Ok(Self {
-      driver: Driver::new(Linux, &sizes)?,
+      driver: Driver::new(Linux, &sizes, rx)?,
       number: NEXT.fetch_add(1, Ordering::Relaxed),
       _not_send: PhantomData,
     })
@@ -261,6 +355,78 @@ impl Ring {
     self.driver.descriptor(socket.key).map(AsFd::as_fd)
   }
 
+  /// Accepts one connection from `listener`. [`Event::Accepted`] brings it.
+  ///
+  /// A place for the new socket is kept from now on. Several accepts can wait on
+  /// one listener, so that the next connection finds one while the ring is busy
+  /// with the last.
+  ///
+  /// # Errors
+  ///
+  /// [`SubmitError::Full`] if no operation or no place for a socket is free, and
+  /// [`SubmitError::UnknownSocket`] if `listener` names no open socket of this
+  /// ring.
+  #[inline]
+  pub fn accept(&mut self, listener: Socket, token: u64) -> Result<OpId, SubmitError> {
+    if listener.ring != self.number {
+      return Err(SubmitError::UnknownSocket);
+    }
+    let key = self.driver.accept(listener.key, token)?;
+    Ok(OpId {
+      ring: self.number,
+      key,
+    })
+  }
+
+  /// Receives whatever `socket` gets, into slots of `class`, a size class of the
+  /// receive pool. [`Event::Received`] brings the bytes, each time that there are
+  /// some.
+  ///
+  /// The receive goes on until the connection ends or fails, or until it is
+  /// cancelled. Then [`Event::RecvEnded`] says why. If the kernel runs out of
+  /// buffers, the receive waits for one, behind the ones that wait already.
+  ///
+  /// **A connection can also end without a word,** and then the receive goes on.
+  /// The peer or the network can vanish. And a kernel newer than Linux 6.1 can
+  /// keep silent about a reset that it finds together with the last bytes. So a
+  /// quiet connection needs a time limit of the caller's own.
+  ///
+  /// # Errors
+  ///
+  /// [`SubmitError::RecvInFlight`] if the socket receives already,
+  /// [`SubmitError::UnknownClass`] if the pool has no such class,
+  /// [`SubmitError::UnknownSocket`] if `socket` names no open socket of this
+  /// ring, and [`SubmitError::Full`] if no operation is free.
+  #[inline]
+  pub fn recv(
+    &mut self,
+    socket: Socket,
+    class: SizeClass,
+    token: u64,
+  ) -> Result<OpId, SubmitError> {
+    if socket.ring != self.number {
+      return Err(SubmitError::UnknownSocket);
+    }
+    // A class index is below eight.
+    let key = self.driver.recv(socket.key, class.index() as u8, token)?;
+    Ok(OpId {
+      ring: self.number,
+      key,
+    })
+  }
+
+  /// Gives the kernel back the slot of `buf`, to receive into it again.
+  ///
+  /// It makes no system call. The slot goes back to its pool instead if the
+  /// kernel has enough of them, if the pool wipes what comes back to it, or if
+  /// another ring has received `buf`.
+  #[inline]
+  pub fn recycle(&mut self, buf: RxBuf) {
+    if buf.ring == self.number {
+      self.driver.recycle(buf.lease);
+    }
+  }
+
   /// Closes a socket. The handle is dead at once.
   ///
   /// The operations on it are cancelled, and each still has its last event. The
@@ -288,9 +454,9 @@ impl Ring {
     op.ring == self.number && self.driver.cancel(op.key)
   }
 
-  /// Hands the kernel everything that was asked for, waits as `wait` says, and
-  /// collects what the kernel has finished. [`next_event`](Self::next_event)
-  /// then reads it.
+  /// Lends the kernel free slots of the receive pool, hands it everything that was
+  /// asked for, waits as `wait` says, and collects what the kernel has finished.
+  /// [`next_event`](Self::next_event) then reads it.
   ///
   /// It makes one system call, and one more for every full queue of
   /// submissions. With [`Wait::now`] it makes none at all if there is nothing to
@@ -298,7 +464,8 @@ impl Ring {
   ///
   /// It can return early, without an event. It does not wait while there are
   /// events that no completion has to bring, such as those of operations that
-  /// were cancelled before they began.
+  /// were cancelled before they began, nor while more receives wait for a buffer
+  /// than one turn lets go on.
   ///
   /// # Errors
   ///
@@ -317,14 +484,25 @@ impl Ring {
   /// [`Waker`]s.
   #[inline]
   pub fn next_event(&mut self) -> Option<Event> {
-    loop {
-      match self.driver.next()? {
-        Happened::Closed { token } => return Some(Event::Closed { token }),
-        Happened::Woken => return Some(Event::Woken),
-        // No operation can be started yet.
-        Happened::Went { .. } | Happened::Ended { .. } => {}
-      }
-    }
+    let ring = self.number;
+    Some(match self.driver.next()? {
+      Happened::Accepted { token, result } => Event::Accepted {
+        token,
+        result: match result {
+          Ok((key, peer)) => Ok((Socket { ring, key }, peer)),
+          Err(errno) => Err(OsError::new(errno)),
+        },
+      },
+      Happened::Received { token, lease } => Event::Received {
+        token,
+        buf: RxBuf { lease, ring },
+      },
+      Happened::RecvEnded { token, why } => Event::RecvEnded { token, why },
+      Happened::Closed { token } => Event::Closed { token },
+      Happened::Woken => Event::Woken,
+      #[cfg(any(test, memslab_uring_sim))]
+      trial => unreachable!("a ring of a program starts no trial: {trial:?}"),
+    })
   }
 
   /// A handle that wakes this ring from any thread.
@@ -336,8 +514,12 @@ impl Ring {
   /// What the ring has counted.
   #[inline]
   pub fn stats(&self) -> RingStats {
+    let (lent, doubtful) = self.driver.buffers();
     RingStats {
       in_kernel: self.driver.in_kernel(),
+      lent,
+      waiting: self.driver.waiting(),
+      doubtful,
       strays: self.driver.strays(),
     }
   }
@@ -366,6 +548,11 @@ impl Ring {
 }
 
 /// A ring that could not [`finish`](Ring::finish) in time.
+///
+/// It holds the ring, so it cannot leave the ring's thread either, and `?` does
+/// not turn it into an error that can, such as a `Box<dyn Error + Send + Sync>`.
+/// [`into_ring`](Self::into_ring) takes the ring out, to finish it later. Whoever
+/// drops this drops the ring, and waits for that up to another second.
 #[derive(Debug, thiserror::Error)]
 #[error("the kernel still has {in_kernel} entries of the ring")]
 pub struct Unfinished {

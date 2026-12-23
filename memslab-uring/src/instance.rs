@@ -18,7 +18,7 @@ use rustix::{
   io::Errno,
   io_uring::{
     IoringEnterFlags, IoringFeatureFlags, IoringOp, IoringRegisterOp, IoringSetupFlags,
-    io_uring_params, io_uring_sqe,
+    io_uring_buf_reg, io_uring_params, io_uring_sqe,
   },
   thread::CpuSet,
 };
@@ -49,9 +49,11 @@ const FEATURES: [(IoringFeatureFlags, Need); 3] = [
 ];
 
 /// The operations that the ring relies on, each with its name in an error.
-const OPERATIONS: [(IoringOp, Need); 2] = [
+const OPERATIONS: [(IoringOp, Need); 4] = [
   (IoringOp::PollAdd, Need::Poll),
   (IoringOp::AsyncCancel, Need::Cancel),
+  (IoringOp::Recv, Need::Receive),
+  (IoringOp::Accept, Need::Accept),
 ];
 
 /// How many entries the queues have. The kernel rounds each one up to a power of
@@ -237,6 +239,30 @@ impl<K: Kernel> Instance<K> {
         .kernel
         .enter(&self.ring, submit, at_least, flags, within)
     }
+  }
+
+  /// Tells the kernel where a group of receive buffers will be lent.
+  ///
+  /// # Safety
+  ///
+  /// The memory that `buffers` describes stays there, and holds entries as the
+  /// kernel wants them, for as long as an operation in flight can take one.
+  pub(crate) unsafe fn register_buffers(
+    &self,
+    mut buffers: io_uring_buf_reg,
+  ) -> Result<(), SetupError> {
+    // SAFETY: the call reads what `buffers` holds, and keeps the memory that it
+    // describes, which is there by the caller's word.
+    unsafe {
+      self.kernel.register(
+        &self.ring,
+        IoringRegisterOp::RegisterPbufRing,
+        ptr::from_mut(&mut buffers).cast::<c_void>(),
+        1,
+      )
+    }
+    .map_err(|errno| SetupError::System(SystemRefused::new(Step::RegisterBuffers, errno)))?;
+    Ok(())
   }
 
   /// Checks that the kernel has every operation that the ring uses.

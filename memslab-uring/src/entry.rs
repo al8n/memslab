@@ -9,8 +9,9 @@ use std::os::fd::RawFd;
 use rustix::{
   event::PollFlags,
   io_uring::{
-    IoringAsyncCancelFlags, IoringOp, addr_or_splice_off_in_union, io_uring_ptr, io_uring_sqe,
-    io_uring_user_data, len_union, op_flags_union,
+    IoringAsyncCancelFlags, IoringOp, IoringRecvFlags, IoringSqeFlags, SocketFlags,
+    addr_or_splice_off_in_union, buf_union, io_uring_ptr, io_uring_sqe, io_uring_user_data,
+    ioprio_union, off_or_addr2_union, op_flags_union,
   },
 };
 
@@ -76,22 +77,67 @@ pub(crate) fn cancel_all(user_data: u64) -> io_uring_sqe {
 }
 
 /// Does nothing, and completes at once.
-#[inline]
+#[cfg(any(test, memslab_uring_sim))]
 pub(crate) fn nop(user_data: u64) -> io_uring_sqe {
   blank(IoringOp::Nop, user_data)
+}
+
+/// Receives what the socket `fd` gets into the next buffer of `group`, and
+/// completes with the number of bytes. If it `goes_on`, it does that again and
+/// again, each time that the socket has something.
+///
+/// It waits until the socket has something, and only then takes a buffer. The
+/// length stays 0: the buffer has its own, and Linux 6.1 refuses another one.
+#[inline]
+pub(crate) fn receive(fd: RawFd, group: u16, goes_on: bool, user_data: u64) -> io_uring_sqe {
+  let recv_flags = if goes_on {
+    IoringRecvFlags::MULTISHOT.union(IoringRecvFlags::POLL_FIRST)
+  } else {
+    IoringRecvFlags::POLL_FIRST
+  };
+  io_uring_sqe {
+    fd,
+    flags: IoringSqeFlags::BUFFER_SELECT,
+    ioprio: ioprio_union { recv_flags },
+    buf: buf_union { buf_group: group },
+    ..blank(IoringOp::Recv, user_data)
+  }
+}
+
+/// Accepts one connection from the listener `fd`. Completes with a new
+/// descriptor, which goes when the process runs another program.
+///
+/// The kernel writes the peer's address to `address`, as much of it as there is
+/// room for. `len` says how much that is, and the kernel replaces it by the
+/// whole length.
+#[inline]
+pub(crate) fn accept(fd: RawFd, address: *mut u8, len: *mut u32, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    fd,
+    addr_or_splice_off_in: addr_or_splice_off_in_union {
+      addr: io_uring_ptr::new(address.cast()),
+    },
+    off_or_addr2: off_or_addr2_union {
+      addr2: io_uring_ptr::new(len.cast()),
+    },
+    op_flags: op_flags_union {
+      accept_flags: SocketFlags::CLOEXEC,
+    },
+    ..blank(IoringOp::Accept, user_data)
+  }
 }
 
 /// Reads what the socket `fd` has, at the most `len` bytes, to `into`. It waits
 /// until there is something. Completes with the number of bytes, or with 0 at
 /// the end of the stream.
-#[inline]
-pub(crate) fn receive(fd: RawFd, into: *mut u8, len: u32, user_data: u64) -> io_uring_sqe {
+#[cfg(any(test, memslab_uring_sim))]
+pub(crate) fn read(fd: RawFd, into: *mut u8, len: u32, user_data: u64) -> io_uring_sqe {
   io_uring_sqe {
     fd,
     addr_or_splice_off_in: addr_or_splice_off_in_union {
       addr: io_uring_ptr::new(into.cast()),
     },
-    len: len_union { len },
+    len: rustix::io_uring::len_union { len },
     ..blank(IoringOp::Recv, user_data)
   }
 }

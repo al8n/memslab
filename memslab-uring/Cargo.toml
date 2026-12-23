@@ -17,9 +17,10 @@ publish = false
 # io_uring exists on Linux only. Elsewhere the crate is empty, and needs nothing.
 [target.'cfg(target_os = "linux")'.dependencies]
 memslab = { version = "0.0.0", path = "..", default-features = false, features = ["std"] }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "io_uring", "mm", "process", "thread"] }
-# The clock alone. rustix reads it through a function that is not inlined, and so
-# no proof that a ring cannot panic would see through it.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "io_uring", "mm", "param", "process", "thread"] }
+# The clock, and the protocol of a socket. rustix reads the clock through a
+# function that is not inlined, and asserts how long the answer about a socket is.
+# So no proof that a ring cannot panic would get past them.
 libc = { version = "0.2", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 
@@ -54,6 +55,13 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(memslab_uring_canary_go_on)',
   'cfg(memslab_uring_canary_close)',
   'cfg(memslab_uring_canary_drop)',
+  # And four with receiving: the kernel gets a buffer twice, one counts as unused
+  # after an error, a whole slot counts as written, and the entry of a Unix socket
+  # goes on.
+  'cfg(memslab_uring_canary_twice)',
+  'cfg(memslab_uring_canary_error)',
+  'cfg(memslab_uring_canary_length)',
+  'cfg(memslab_uring_canary_end)',
   # The tests of the paths that leak on purpose, which CI runs in a step of their
   # own, with leak checks off.
   'cfg(memslab_leak_tests)',
