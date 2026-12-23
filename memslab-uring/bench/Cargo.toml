@@ -1,0 +1,61 @@
+# An echo server on one core: memslab-uring against liburing in C, and against four
+# runtimes. A workspace of its own, so that nobody else gets their dependencies.
+[workspace]
+
+[package]
+name = "memslab-uring-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Each runtime is behind a feature, because each takes its time to build.
+[target.'cfg(target_os = "linux")'.dependencies]
+memslab = { path = "../.." }
+memslab-uring = { path = ".." }
+hdrhistogram = { version = "7", default-features = false }
+rustix = { version = "1.1.6", features = ["event", "net", "thread"] }
+compio = { version = "0.19", features = ["io", "net"], optional = true }
+futures-lite = { version = "2", optional = true }
+glommio = { version = "0.9", optional = true }
+monoio = { version = "0.2.4", optional = true }
+tokio-uring = { version = "0.5", optional = true }
+
+[features]
+compio = ["dep:compio"]
+glommio = ["dep:glommio", "dep:futures-lite"]
+monoio = ["dep:monoio"]
+tokio-uring = ["dep:tokio-uring"]
+runtimes = ["compio", "glommio", "monoio", "tokio-uring"]
+
+[[bin]]
+name = "echo-compio"
+path = "src/bin/echo_compio.rs"
+required-features = ["compio"]
+
+[[bin]]
+name = "echo-glommio"
+path = "src/bin/echo_glommio.rs"
+required-features = ["glommio"]
+
+[[bin]]
+name = "echo-monoio"
+path = "src/bin/echo_monoio.rs"
+required-features = ["monoio"]
+
+[[bin]]
+name = "echo-tokio-uring"
+path = "src/bin/echo_tokio_uring.rs"
+required-features = ["tokio-uring"]
+
+[[bin]]
+name = "echo-memslab"
+path = "src/bin/echo_memslab.rs"
+
+[[bin]]
+name = "load"
+path = "src/bin/load.rs"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
