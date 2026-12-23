@@ -1,0 +1,257 @@
+# The crate `memslab-uring`, which lives on Linux alone. Its jobs stand apart
+# from memslab's (`ci.yml`), because they need other machines and other tools.
+# `ci.yml` checks the format of both.
+name: uring
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - 'memslab-uring/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'ci/**'
+      - '.github/workflows/uring.yml'
+  workflow_dispatch:
+  # The kernels move on by themselves.
+  schedule:
+    - cron: "0 3 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  # No backtraces: a property test that fails prints one for each case that it
+  # tries on the way to the smallest.
+  RUST_BACKTRACE: 0
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its
+  # own verdict. `ci.yml` says why both halves are needed.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  # The lints, the documentation, and the oldest toolchain that the crate
+  # promises. Outside Linux the crate is empty, and has to build all the same.
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: cargo clippy -p memslab-uring --all-targets
+        run: cargo clippy -p memslab-uring --all-targets --no-deps -- -D warnings
+      - name: cargo doc -p memslab-uring
+        if: ${{ !cancelled() }}
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc -p memslab-uring --no-deps
+      - name: Build with the toolchain `rust-version` names
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("memslab-uring/Cargo.toml", "rb"))["package"]["rust-version"])')"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo +"$msrv" build -p memslab-uring
+
+  # Every test on the runner's own kernel.
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo test -p memslab-uring
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          log="$(mktemp)"
+          cargo test -p memslab-uring --lib 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+
+  # Every test on the newest release of each longterm branch from 6.1 on, in a
+  # virtual machine. The tests hold the simulated kernel against each of them.
+  # The ARM kernel has pages of 64 KiB.
+  vm:
+    name: linux-${{ matrix.branch }}-${{ matrix.arch }}-${{ matrix.pages }}k
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { branch: "6.1", os: ubuntu-latest, arch: x86_64, qemu: x86, pages: 4 }
+          - { branch: "6.6", os: ubuntu-latest, arch: x86_64, qemu: x86, pages: 4 }
+          - { branch: "6.12", os: ubuntu-latest, arch: x86_64, qemu: x86, pages: 4 }
+          - { branch: "6.18", os: ubuntu-latest, arch: x86_64, qemu: x86, pages: 4 }
+          - { branch: "6.18", os: ubuntu-24.04-arm, arch: aarch64, qemu: arm, pages: 64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      BRANCH: ${{ matrix.branch }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the newest release of the branch
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(curl -fsSL --retry 5 --retry-all-errors https://www.kernel.org/releases.json \
+            | jq -r --arg branch "$BRANCH." '[.releases[].version | select(startswith($branch))][0] // empty')"
+          if [ -z "$version" ]; then
+            echo "::error::kernel.org lists no release of $BRANCH"
+            exit 1
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+      - name: Cache the kernel
+        id: kernel
+        uses: actions/cache@v6
+        with:
+          path: target/vm-kernel
+          key: vm-kernel-${{ matrix.arch }}-${{ matrix.pages }}k-${{ steps.release.outputs.version }}-${{ hashFiles('ci/vm_kernel.sh') }}
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-${{ matrix.qemu }} busybox-static cpio
+      - name: Build the kernel
+        if: steps.kernel.outputs.cache-hit != 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          PAGES: ${{ matrix.pages }}
+        run: |
+          sudo apt-get install -y --no-install-recommends flex bison bc libelf-dev
+          ci/vm_kernel.sh "$VERSION" "$PAGES" target/vm-kernel
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add "$TARGET"
+      - name: Build the tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p memslab-uring --lib --target "$TARGET" --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | .executable' \
+            | tee "$RUNNER_TEMP/binaries"
+          test -s "$RUNNER_TEMP/binaries"
+      - name: Run the tests in the machine
+        shell: bash
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          mapfile -t binaries < "$RUNNER_TEMP/binaries"
+          ci/vm_run.sh target/vm-kernel "${binaries[@]}"
+
+  # Miri over the simulated kernel, under both borrow models. One test has that
+  # kernel on a thread of its own, so Miri also sees whether the queues' indexes
+  # order the two sides. The planted defect takes the release from one of them.
+  miri:
+    name: miri (${{ matrix.model }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { model: stacked, flags: "" }
+          - { model: tree, flags: "-Zmiri-tree-borrows" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust nightly, with miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          rustup default nightly
+          cargo miri setup
+      - name: cargo miri test -p memslab-uring
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo miri test -p memslab-uring --lib 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: A tail stored without release (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_tail
+        run: >-
+          bash ci/must_fail.sh "the tail canary under miri"
+          'Undefined Behavior' 'Data race detected'
+          -- cargo miri test -p memslab-uring --lib
+          -- --exact instance::tests::a_kernel_on_another_thread_sees_whole_entries
+
+  # The sanitizers. They need the standard library built with them, all but
+  # AddressSanitizer.
+  sanitizer:
+    name: sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust nightly, with rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
+          rustup default nightly
+      # ThreadSanitizer knows what libc's functions do to memory, and nothing of
+      # a system call that rustix makes itself. Then it takes two rings that were
+      # mapped at one address, one after the other, for a race. So rustix goes
+      # through libc here.
+      - name: ThreadSanitizer
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=thread --cfg rustix_use_libc
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo -Zbuild-std test -p memslab-uring --lib --target "$TARGET" 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: A tail stored without release, under ThreadSanitizer (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=thread --cfg rustix_use_libc --cfg memslab_uring_canary_tail
+        run: >-
+          bash ci/must_fail.sh "the tail canary under ThreadSanitizer"
+          'WARNING: ThreadSanitizer: data race'
+          -- cargo -Zbuild-std test -p memslab-uring --lib --target x86_64-unknown-linux-gnu
+          -- --exact instance::tests::a_kernel_on_another_thread_sees_whole_entries
+      - name: AddressSanitizer, with leak detection
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -p memslab-uring --lib --target "$TARGET" 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: MemorySanitizer, over the simulated kernel
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memslab_msan
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo -Zbuild-std test -p memslab-uring --lib --target "$TARGET" 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
