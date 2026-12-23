@@ -4,7 +4,8 @@
 //! everything than they could use: of operations, of sockets, and of buffers.
 //!
 //! The server sends back whatever comes in, in the buffers in which it came. The
-//! clients look at every byte of it.
+//! clients look at every byte of it. Now and then they keep a buffer, and look
+//! whether anybody writes to it when it is theirs.
 
 #![cfg(target_os = "linux")]
 
@@ -16,7 +17,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig, SizeClass};
+use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig, SizeClass, SlabLease};
 use memslab_seal::{OnAllocation, Sealable, seal};
 use memslab_uring::{
   Event, RecvEnd, Ring, RingConfig, RxBuf, Socket, SubmitError, TxBuf, Wait, Waker,
@@ -38,6 +39,9 @@ const CONNECTIONS: usize = 32;
 
 /// The receive buffers of each side. A message can take five of them.
 const BUFFERS: u16 = 24;
+
+/// How many of them the clients keep.
+const KEPT: usize = 4;
 
 /// The most that one message holds.
 const LONGEST: usize = 16 << 10;
@@ -281,6 +285,11 @@ struct Clients {
   address: SocketAddr,
   /// Every message is a piece of this.
   pattern: Vec<u8>,
+  /// Buffers that have come in, and were filled with something else. No tool sees
+  /// where the kernel writes. So these show whether it writes to memory that it has
+  /// given back.
+  kept: VecDeque<SlabLease>,
+  filler: Vec<u8>,
   talks: Vec<Talk>,
   random: u64,
   begun: u64,
@@ -304,6 +313,7 @@ impl Clients {
       len: 0,
       back: 0,
     };
+    let whole = pool.checkout_slot(class).unwrap().capacity();
     let mut clients = Self {
       ring: Ring::new(&config, &pool).unwrap(),
       class,
@@ -311,6 +321,8 @@ impl Clients {
       slots,
       address,
       pattern: Vec::new(),
+      kept: VecDeque::with_capacity(KEPT + 1),
+      filler: vec![0xA5; whole],
       talks: vec![talk; CONNECTIONS],
       random: 0x9E37_79B9_7F4A_7C15,
       begun: 0,
@@ -363,6 +375,12 @@ impl Clients {
     }
     let (done, strays) = (self.done, self.ring.stats().strays);
     self.ring.finish(Duration::from_secs(1)).unwrap();
+    for lease in &self.kept {
+      assert!(
+        lease.data() == self.filler,
+        "a write to a buffer that was kept"
+      );
+    }
     assert_eq!(seal.count(), 0, "the clients allocate");
     drop(seal);
     assert_eq!((done, strays), (MESSAGES, 0));
@@ -420,6 +438,25 @@ impl Clients {
     }
   }
 
+  /// Gives a buffer back to the kernel, or fills it with something else, and gives it
+  /// to the pool some buffers later.
+  fn done_with(&mut self, buf: RxBuf) {
+    if self.random(4) > 0 {
+      return self.ring.recycle(buf);
+    }
+    let mut lease = buf.into_lease();
+    lease.clear();
+    lease.extend_from_slice(&self.filler).unwrap();
+    self.kept.push_back(lease);
+    if self.kept.len() > KEPT {
+      let lease = self.kept.pop_front().unwrap();
+      assert!(
+        lease.data() == self.filler,
+        "a write to a buffer that was kept"
+      );
+    }
+  }
+
   fn digest(&mut self, event: Event) {
     match event {
       Event::Connected { token, result } => {
@@ -440,13 +477,14 @@ impl Clients {
         let expected = &self.pattern[talk.at..][talk.back..end];
         assert!(buf.data() == expected, "other bytes: {talk:?}");
         talk.back = end;
-        self.ring.recycle(buf);
-        if talk.back == talk.len {
+        let (whole, sends) = (talk.back == talk.len, talk.sends);
+        if whole {
           talk.stage = Stage::Answered;
           self.done += 1;
-          if !talk.sends {
-            self.say(token as usize);
-          }
+        }
+        self.done_with(buf);
+        if whole && !sends {
+          self.say(token as usize);
         }
       }
       Event::Sent {
