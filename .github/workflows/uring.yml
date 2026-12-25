@@ -101,63 +101,73 @@ jobs:
           cargo test -p memslab-uring --doc 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
       # Defects that no memory tool can see, because no memory is touched. The
-      # ring's model reports them, or the simulated kernel does.
+      # ring's model reports them, or the simulated kernel does. Each has a script
+      # that goes to its place.
       - name: A cancelled operation that goes on (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_go_on
         run: >-
           bash ci/must_fail.sh "the go-on canary"
-          'a_ring_does_what_its_model_expects ... FAILED' 'a cancelled operation goes on'
+          'a_cancelled_operation_does_not_go_on ... FAILED' 'a cancelled operation goes on'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_cancelled_operation_does_not_go_on
       - name: A descriptor closed while an entry names it (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_close
         run: >-
           bash ci/must_fail.sh "the close canary"
-          'a_ring_does_what_its_model_expects ... FAILED'
+          'a_descriptor_waits_for_its_entries ... FAILED'
           'a descriptor is closed while an entry names it'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_descriptor_waits_for_its_entries
       - name: A slot freed before the operation's last completion (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_slot
         run: >-
           bash ci/must_fail.sh "the slot canary"
-          'a_ring_does_what_its_model_expects ... FAILED' 'a completion for nobody'
+          'a_slot_waits_for_its_last_completion ... FAILED' 'a completion for nobody'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_slot_waits_for_its_last_completion
       - name: A buffer that the kernel gets twice (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_twice
         run: >-
           bash ci/must_fail.sh "the twice canary"
-          'a_ring_does_what_its_model_expects ... FAILED' 'a buffer is lent twice'
+          'a_buffer_is_lent_once ... FAILED' 'a buffer is lent twice'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_buffer_is_lent_once
       - name: A Unix socket whose end is never found (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_end
         run: >-
           bash ci/must_fail.sh "the end canary"
-          'a_ring_does_what_its_model_expects ... FAILED'
+          'a_unix_socket_finds_its_end ... FAILED'
           'nothing would ever end this wait'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_unix_socket_finds_its_end
+      - name: A send that starts again from its beginning (MUST FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_short
+        run: >-
+          bash ci/must_fail.sh "the short canary"
+          'a_send_goes_on_where_it_has_stopped ... FAILED' 'other bytes'
+          -- cargo test -p memslab-uring --lib
+          -- --exact driver::tests::scripts::a_send_goes_on_where_it_has_stopped
       - name: A buffer that counts as unused after an error (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
           RUSTFLAGS: -Dwarnings --cfg memslab_uring_canary_error
         run: >-
           bash ci/must_fail.sh "the error canary"
-          'a_ring_does_what_its_model_expects ... FAILED' 'a buffer is lent twice'
+          'a_buffer_that_an_error_has_named_is_not_free ... FAILED' 'a buffer is lent twice'
           -- cargo test -p memslab-uring --lib
-          -- --exact driver::tests::a_ring_does_what_its_model_expects
+          -- --exact driver::tests::scripts::a_buffer_that_an_error_has_named_is_not_free
 
   # Every test on the newest release of each longterm branch from 6.1 on, in a
   # virtual machine. The tests hold the simulated kernel against each of them.
