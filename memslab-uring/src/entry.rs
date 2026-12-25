@@ -9,9 +9,9 @@ use std::os::fd::RawFd;
 use rustix::{
   event::PollFlags,
   io_uring::{
-    IoringAsyncCancelFlags, IoringOp, IoringRecvFlags, IoringSqeFlags, SocketFlags,
+    IoringAsyncCancelFlags, IoringOp, IoringRecvFlags, IoringSqeFlags, SendFlags, SocketFlags,
     addr_or_splice_off_in_union, buf_union, io_uring_ptr, io_uring_sqe, io_uring_user_data,
-    ioprio_union, off_or_addr2_union, op_flags_union,
+    ioprio_union, len_union, off_or_addr2_union, op_flags_union,
   },
 };
 
@@ -104,6 +104,39 @@ pub(crate) fn receive(fd: RawFd, group: u16, goes_on: bool, user_data: u64) -> i
   }
 }
 
+/// Sends up to `len` bytes from `from` on the socket `fd`. Completes with how many
+/// the socket has taken, as soon as it has taken one, or with an error. No signal
+/// comes if the connection is gone.
+#[inline]
+pub(crate) fn send(fd: RawFd, from: *const u8, len: u32, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    fd,
+    addr_or_splice_off_in: addr_or_splice_off_in_union {
+      addr: io_uring_ptr::new(from.cast_mut().cast()),
+    },
+    len: len_union { len },
+    op_flags: op_flags_union {
+      send_flags: SendFlags::NOSIGNAL,
+    },
+    ..blank(IoringOp::Send, user_data)
+  }
+}
+
+/// Connects the socket `fd` to the address that lies at `address`, `len` bytes
+/// long. Completes with 0 when the connection is there.
+#[inline]
+pub(crate) fn connect(fd: RawFd, address: *const u8, len: u32, user_data: u64) -> io_uring_sqe {
+  io_uring_sqe {
+    fd,
+    addr_or_splice_off_in: addr_or_splice_off_in_union {
+      addr: io_uring_ptr::new(address.cast_mut().cast()),
+    },
+    // The kernel looks for the length where other operations have an offset.
+    off_or_addr2: off_or_addr2_union { off: len as u64 },
+    ..blank(IoringOp::Connect, user_data)
+  }
+}
+
 /// Accepts one connection from the listener `fd`. Completes with a new
 /// descriptor, which goes when the process runs another program.
 ///
@@ -137,7 +170,7 @@ pub(crate) fn read(fd: RawFd, into: *mut u8, len: u32, user_data: u64) -> io_uri
     addr_or_splice_off_in: addr_or_splice_off_in_union {
       addr: io_uring_ptr::new(into.cast()),
     },
-    len: rustix::io_uring::len_union { len },
+    len: len_union { len },
     ..blank(IoringOp::Recv, user_data)
   }
 }

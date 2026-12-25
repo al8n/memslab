@@ -44,8 +44,11 @@ pub(crate) struct Place<F> {
   entries: u32,
   /// Whether it is TCP.
   tcp: bool,
-  /// Whether one of its operations receives.
+  /// Whether the ring has ended the direction in which it receives.
+  shut: bool,
+  /// Whether one of its operations receives, and whether one sends.
   receives: bool,
+  sends: bool,
   fd: Option<F>,
   /// The caller's own number for the close.
   token: u64,
@@ -82,7 +85,9 @@ impl<F> SocketTable<F> {
         state: State::Free,
         entries: 0,
         tcp: false,
+        shut: false,
         receives: false,
+        sends: false,
         fd: None,
         token: 0,
         ops: List::EMPTY,
@@ -126,7 +131,9 @@ impl<F> SocketTable<F> {
     };
     place.state = State::Open;
     place.tcp = tcp;
+    place.shut = false;
     place.receives = false;
+    place.sends = false;
     place.fd = Some(fd);
     Ok(place.key)
   }
@@ -159,12 +166,8 @@ impl<F> SocketTable<F> {
 
   /// Whether an operation of an open socket receives.
   #[inline]
-  pub(crate) fn receives(&self, key: Key) -> Option<bool> {
-    self
-      .places
-      .get(key.index() as usize)
-      .filter(|place| place.key == key && place.state == State::Open)
-      .map(|place| place.receives)
+  pub(crate) fn receives(&mut self, key: Key) -> Option<bool> {
+    self.open(key).map(|place| place.receives)
   }
 
   /// Notes whether an operation of the socket at `index` receives.
@@ -175,6 +178,20 @@ impl<F> SocketTable<F> {
     }
   }
 
+  /// Whether an operation of an open socket sends.
+  #[inline]
+  pub(crate) fn sends(&mut self, key: Key) -> Option<bool> {
+    self.open(key).map(|place| place.sends)
+  }
+
+  /// Notes whether an operation of the socket at `index` sends.
+  #[inline]
+  pub(crate) fn set_sends(&mut self, index: u32, sends: bool) {
+    if let Some(place) = self.places.get_mut(index as usize) {
+      place.sends = sends;
+    }
+  }
+
   /// Whether the socket at `index` is TCP.
   #[inline]
   pub(crate) fn is_tcp(&self, index: u32) -> bool {
@@ -182,6 +199,26 @@ impl<F> SocketTable<F> {
       .places
       .get(index as usize)
       .is_some_and(|place| place.tcp)
+  }
+
+  /// Notes that the direction in which the socket at `index` receives has ended, by
+  /// this side's will.
+  #[inline]
+  pub(crate) fn shut(&mut self, index: u32) {
+    if let Some(place) = self.places.get_mut(index as usize) {
+      place.shut = true;
+    }
+  }
+
+  /// Whether one entry may receive from the socket at `index` again and again. It
+  /// finds the end behind the last bytes only if the socket says there that there is
+  /// more. TCP does, when its peer has set that end.
+  #[inline]
+  pub(crate) fn goes_on(&self, index: u32) -> bool {
+    self
+      .places
+      .get(index as usize)
+      .is_some_and(|place| place.tcp && !place.shut)
   }
 
   /// The operations of the socket at `index`, open or not.

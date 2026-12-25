@@ -6,7 +6,7 @@
 //! that runs over the real one.
 
 use core::{ffi::c_void, ptr::NonNull, time::Duration};
-use std::os::fd::RawFd;
+use std::{net::Shutdown, os::fd::RawFd};
 
 use rustix::{
   io::Errno,
@@ -118,6 +118,9 @@ pub(crate) trait Kernel: Clone {
 
   /// `getsockopt(2)`: whether `fd` is a TCP socket.
   fn is_tcp(&self, fd: &Self::Fd) -> bool;
+
+  /// `shutdown(2)`: ends one direction of a connection, or both.
+  fn shutdown(&self, fd: &Self::Fd, how: Shutdown) -> Result<(), Errno>;
 
   /// Takes charge of a descriptor that an operation has made.
   ///
