@@ -110,29 +110,45 @@ fn a_place_is_kept_for_a_connection_that_is_to_come() {
   assert_eq!(table.reserve(), None);
 }
 
+/// What an open socket does: whether it receives, and whether it sends.
+fn does(table: &mut SocketTable<Fd>, socket: Key) -> Option<(bool, bool)> {
+  table.receives(socket).zip(table.sends(socket))
+}
+
 #[test]
-fn a_new_socket_does_not_receive() {
+fn a_new_socket_neither_receives_nor_sends() {
   let mut table = SocketTable::new(1).unwrap();
   let socket = table.adopt(Fd::new(()), false).unwrap();
-  assert_eq!(table.receives(socket), Some(false));
+  assert_eq!(does(&mut table, socket), Some((false, false)));
+  for index in [0, 1] {
+    table.set_receives(index, true);
+  }
+  assert_eq!(does(&mut table, socket), Some((true, false)));
+  for index in [0, 1] {
+    table.set_sends(index, true);
+  }
+  table.set_receives(0, false);
+  assert_eq!(does(&mut table, socket), Some((false, true)));
   table.set_receives(0, true);
-  table.set_receives(1, true);
-  assert_eq!(table.receives(socket), Some(true));
   table.close(socket, 0).unwrap();
-  assert_eq!(table.receives(socket), None);
+  assert_eq!((table.receives(socket), table.sends(socket)), (None, None));
   table.go_on_closing(0);
   table.next_closed().unwrap();
   let next = table.adopt(Fd::new(()), false).unwrap();
-  assert_eq!(table.receives(next), Some(false));
+  assert_eq!(does(&mut table, next), Some((false, false)));
 }
 
-/// The next tenant of a place says anew what it is.
+/// Only TCP receives with an entry that goes on, and not after its direction was
+/// ended. The next tenant of a place says anew what it is.
 #[test]
 fn a_socket_is_tcp_or_not() {
   let mut table = SocketTable::new(1).unwrap();
   for tcp in [true, false, true] {
     let socket = table.adopt(Fd::new(()), tcp).unwrap();
     assert_eq!((table.is_tcp(0), table.is_tcp(1)), (tcp, false));
+    assert_eq!((table.goes_on(0), table.goes_on(1)), (tcp, false));
+    table.shut(0);
+    assert_eq!((table.is_tcp(0), table.goes_on(0)), (tcp, false));
     table.close(socket, 0).unwrap();
     table.go_on_closing(0);
     table.next_closed().unwrap();

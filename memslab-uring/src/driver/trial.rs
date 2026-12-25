@@ -54,7 +54,7 @@ impl<K: Kernel> Driver<K> {
         let len = u32::try_from(lease.capacity()).ok()?;
         Some(entry::read(fd?, lease.as_mut_ptr(), len, number))
       }
-      Work::Recv { .. } | Work::Accept { .. } => None,
+      Work::Recv { .. } | Work::Accept { .. } | Work::Connect | Work::Send => None,
     }
   }
 

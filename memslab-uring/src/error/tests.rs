@@ -53,6 +53,8 @@ fn needs_and_steps_have_names_of_their_own() {
     Need::Cancel,
     Need::Receive,
     Need::Accept,
+    Need::Send,
+    Need::Connect,
   ]
   .map(|need| need.to_string());
   let steps = [

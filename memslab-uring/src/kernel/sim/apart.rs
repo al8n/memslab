@@ -15,6 +15,7 @@ use core::{
   time::Duration,
 };
 use std::{
+  net::Shutdown,
   os::fd::RawFd,
   sync::{Arc, Mutex},
   thread::{self, JoinHandle},
@@ -223,6 +224,10 @@ impl Kernel for Apart {
   }
 
   fn is_tcp(&self, _fd: &()) -> bool {
+    unreachable!("no socket is here")
+  }
+
+  fn shutdown(&self, _fd: &(), _how: Shutdown) -> Result<(), Errno> {
     unreachable!("no socket is here")
   }
 

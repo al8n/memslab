@@ -19,6 +19,8 @@ use core::{cell::UnsafeCell, fmt::Write as _, net::SocketAddr, ops::Range, time:
 use std::{
   collections::{BTreeMap, VecDeque},
   io::Write as _,
+  net::Shutdown,
+  os::fd::RawFd,
   sync::Arc,
   thread::JoinHandle,
 };
@@ -47,7 +49,8 @@ use crate::{
     sim::{Release, Sim, SimFd},
   },
   ops::{Key, Work},
-  ring::Wait,
+  ring::{RxBuf, Wait},
+  sends::TxBuf,
 };
 
 /// What a script needs from the world around its ring.
@@ -70,6 +73,10 @@ trait World: Kernel {
   /// Both ends of a new TCP connection, on this machine's own network.
   fn connection(&self) -> (Self::Fd, Self::Fd);
   fn send(&self, end: &Self::Fd, bytes: &[u8]);
+  /// Sends dots from `end` until there is no room for more.
+  fn fill(&self, end: &Self::Fd);
+  /// Reads what is there now, up to `most` bytes.
+  fn read(&self, end: &Self::Fd, most: usize) -> Vec<u8>;
   /// Closes one end of a TCP connection, and resets it for the other.
   fn reset(&self, end: Self::Fd);
   /// Waits until `end` is ready for `events`, as `poll(2)` does. It reads nothing.
@@ -86,6 +93,14 @@ trait World: Kernel {
   /// A connection to that listener, which waits to be accepted: the peer's end,
   /// and its address.
   fn connect(&self, listener: &Self::Fd) -> (Self::Fd, SocketAddr);
+  /// A listener for TCP that has no room for another connection.
+  fn full_listener(&self) -> Self::Fd;
+  /// Where a listener for TCP listens.
+  fn address(&self, listener: &Self::Fd) -> SocketAddr;
+  /// Accepts the connection that waits in a listener for TCP.
+  fn accept(&self, listener: &Self::Fd) -> Self::Fd;
+  /// A TCP socket without a connection.
+  fn socket(&self) -> Self::Fd;
   /// A listener for Unix sockets, and a connection that waits there. Its peer has
   /// an address of 103 bytes.
   fn unix_connection(&self) -> (Self::Fd, Self::Fd);
@@ -136,6 +151,14 @@ impl World for Sim {
     Sim::send(self, end, bytes);
   }
 
+  fn fill(&self, end: &SimFd) {
+    Sim::fill(self, end);
+  }
+
+  fn read(&self, end: &SimFd, most: usize) -> Vec<u8> {
+    Sim::read(self, end, most)
+  }
+
   fn reset(&self, end: SimFd) {
     Sim::reset(self, end);
   }
@@ -163,6 +186,22 @@ impl World for Sim {
     bytes.resize(16, 0);
     let address = "127.0.0.1:7".parse().unwrap();
     (Sim::connect(self, listener, &bytes), address)
+  }
+
+  fn full_listener(&self) -> SimFd {
+    self.listener_for(0, true)
+  }
+
+  fn address(&self, listener: &SimFd) -> SocketAddr {
+    Sim::address(self, listener)
+  }
+
+  fn accept(&self, listener: &SimFd) -> SimFd {
+    Sim::accept(self, listener)
+  }
+
+  fn socket(&self) -> SimFd {
+    Sim::socket(self)
   }
 
   fn unix_connection(&self) -> (SimFd, SimFd) {
@@ -254,6 +293,29 @@ mod real {
       assert_eq!(write(end, bytes), Ok(bytes.len()));
     }
 
+    fn fill(&self, end: &OwnedFd) {
+      loop {
+        match write(end, &[b'.'; 1024]) {
+          Ok(_) => {}
+          Err(Errno::AGAIN) => return,
+          Err(other) => panic!("not what a stream answers: {other:?}"),
+        }
+      }
+    }
+
+    fn read(&self, end: &OwnedFd, most: usize) -> Vec<u8> {
+      let (mut bytes, mut some) = (Vec::new(), [0; 4096]);
+      while bytes.len() < most {
+        let room = some.len().min(most - bytes.len());
+        match read(end, &mut some[..room]) {
+          Ok(0) | Err(Errno::AGAIN) => break,
+          Ok(count) => bytes.extend(&some[..count]),
+          Err(other) => panic!("not what a stream answers: {other:?}"),
+        }
+      }
+      bytes
+    }
+
     fn reset(&self, end: OwnedFd) {
       set_socket_linger(&end, Some(Duration::ZERO)).unwrap();
     }
@@ -293,6 +355,34 @@ mod real {
       peer.set_nonblocking(true).unwrap();
       let address = peer.local_addr().unwrap();
       (peer.into(), address)
+    }
+
+    fn full_listener(&self) -> OwnedFd {
+      let listener = self.socket();
+      bind(&listener, &SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+      // It has room for two, which stay there when their peers close.
+      listen(&listener, 1).unwrap();
+      for _ in 0..2 {
+        drop(self.connect(&listener));
+      }
+      listener
+    }
+
+    fn address(&self, listener: &OwnedFd) -> SocketAddr {
+      let listener = TcpListener::from(listener.try_clone().unwrap());
+      listener.local_addr().unwrap()
+    }
+
+    fn accept(&self, listener: &OwnedFd) -> OwnedFd {
+      let listener = TcpListener::from(listener.try_clone().unwrap());
+      let (end, _) = listener.accept().unwrap();
+      end.set_nonblocking(true).unwrap();
+      end.into()
+    }
+
+    fn socket(&self) -> OwnedFd {
+      let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+      socket_with(AddressFamily::INET, SocketType::STREAM, flags, None).unwrap()
     }
 
     fn unix_connection(&self) -> (OwnedFd, OwnedFd) {
@@ -493,6 +583,16 @@ impl<W: World> Rig<W> {
     self.push(entry::accept(fd, address, len, user_data));
   }
 
+  /// Connects `socket` to `to`, an address that goes to the field `field`.
+  fn connect(&mut self, socket: &W::Fd, to: SocketAddr, field: u32, user_data: u64) {
+    let fd = self.world.number(socket);
+    // SAFETY: no script uses a field again.
+    unsafe { self.fields.write(field, to) };
+    // SAFETY: as above.
+    let (address, len) = unsafe { self.fields.written(field) }.unwrap();
+    self.push(entry::connect(fd, address, len, user_data));
+  }
+
   /// Reads every completion that is there, each of an accept that has brought a
   /// connection, and returns this side's ends. `field` says which field belongs
   /// to a number. Which accept gets which connection, the kernel chooses.
@@ -523,6 +623,11 @@ impl<W: World> Rig<W> {
   }
 }
 
+/// The entry of a send of `bytes`.
+fn send(fd: RawFd, bytes: &[u8], user_data: u64) -> io_uring_sqe {
+  entry::send(fd, bytes.as_ptr(), bytes.len() as u32, user_data)
+}
+
 /// The name of an error, for a trace.
 fn name(errno: Errno) -> String {
   let names = [
@@ -536,6 +641,11 @@ fn name(errno: Errno) -> String {
     (Errno::EXIST, "EXIST"),
     (Errno::FAULT, "FAULT"),
     (Errno::CONNRESET, "CONNRESET"),
+    (Errno::PIPE, "PIPE"),
+    (Errno::NOTCONN, "NOTCONN"),
+    (Errno::ALREADY, "ALREADY"),
+    (Errno::ISCONN, "ISCONN"),
+    (Errno::CONNREFUSED, "CONNREFUSED"),
   ];
   match names.iter().find(|(known, _)| *known == errno) {
     Some((_, name)) => (*name).to_owned(),
@@ -1166,6 +1276,259 @@ scripts! {
     rig.reap();
   }
 
+  /// A send is over as soon as the socket has taken the bytes. One of nothing is
+  /// too.
+  fn send_a_little(rig, SIZES) {
+    for (near, far) in [rig.world.pair(), rig.world.connection()] {
+      let fd = rig.world.number(&near);
+      let bytes = b"abc".to_vec();
+      rig.push(send(fd, &bytes, 1));
+      rig.turn();
+      rig.reap();
+      rig.push(send(fd, &[], 2));
+      rig.turn();
+      rig.reap();
+      rig.world.wait_until(&far, PollFlags::IN);
+      let got = rig.world.read(&far, 9);
+      rig.note(format!("got: {got:?}"));
+    }
+  }
+
+  /// A send waits while the socket has no room, and a cancel ends it then. It goes
+  /// on when the other end has read enough.
+  fn send_waits_for_room(rig, SIZES) {
+    let (near, far) = rig.world.pair();
+    let fd = rig.world.number(&near);
+    rig.world.fill(&near);
+    let bytes = b"abc".to_vec();
+    rig.push(send(fd, &bytes, 1));
+    rig.turn();
+    rig.reap();
+    rig.push(entry::cancel(1, 2));
+    rig.turn();
+    rig.reap();
+    rig.push(send(fd, &bytes, 3));
+    rig.turn();
+    rig.reap();
+    let before = rig.world.read(&far, usize::MAX);
+    rig.note(format!("dots alone: {}", before.iter().all(|byte| *byte == b'.')));
+    rig.turn();
+    rig.reap();
+    let got = rig.world.read(&far, 9);
+    rig.note(format!("got: {got:?}"));
+  }
+
+  /// Nobody is at the other end. A Unix socket says so at once. TCP takes some bytes
+  /// first, and finds out when the answer comes. An end that was shut down says so
+  /// at once, too.
+  fn send_to_nobody(rig, SIZES) {
+    let bytes = b"abc".to_vec();
+    for tcp in [false, true] {
+      let (near, far) = if tcp { rig.world.connection() } else { rig.world.pair() };
+      let fd = rig.world.number(&near);
+      drop(far);
+      rig.world.wait_until(&near, PollFlags::RDHUP);
+      rig.push(send(fd, &bytes, 1));
+      rig.turn();
+      rig.reap();
+      rig.world.wait_until(&near, PollFlags::HUP);
+      rig.push(send(fd, &bytes, 2));
+      rig.turn();
+      rig.reap();
+      let (near, far) = if tcp { rig.world.connection() } else { rig.world.pair() };
+      let fd = rig.world.number(&near);
+      rig.world.shutdown(&near, Shutdown::Write).unwrap();
+      let ends = rig.world.ends(&far);
+      rig.note(format!("the far end sees the end: {ends}"));
+      rig.push(send(fd, &bytes, 3));
+      rig.turn();
+      rig.reap();
+    }
+  }
+
+  /// A send that waits for room fails as soon as its direction ends, though a Unix
+  /// socket never says that it is ready for one then.
+  fn shutdown_under_a_send(rig, SIZES) {
+    let bytes = b"abc".to_vec();
+    for reads in [true, false] {
+      let (near, far) = rig.world.pair();
+      let fd = rig.world.number(&near);
+      rig.world.fill(&near);
+      rig.push(send(fd, &bytes, 1));
+      rig.turn();
+      rig.reap();
+      rig.world.shutdown(&near, Shutdown::Write).unwrap();
+      rig.turn();
+      rig.reap();
+      if reads {
+        rig.world.read(&far, usize::MAX);
+      } else {
+        rig.world.shutdown(&near, Shutdown::Read).unwrap();
+      }
+      rig.turn();
+      rig.reap();
+    }
+  }
+
+  /// A receive ends when its own side wants nothing more.
+  fn shutdown_under_a_receive(rig, SIZES) {
+    for (near, _far) in [rig.world.pair(), rig.world.connection()] {
+      let fd = rig.world.number(&near);
+      let mut place = Box::new([0; 8]);
+      rig.push(read(fd, &mut place, false, 1));
+      rig.turn();
+      rig.reap();
+      rig.world.shutdown(&near, Shutdown::Read).unwrap();
+      rig.turn();
+      rig.reap();
+    }
+  }
+
+  /// The same behind bytes that have come. TCP says that there is more behind the last
+  /// ones if its peer has ended its side, but not if this side has. So a receive that
+  /// goes on, and is started after that, waits for ever. Another one finds the end.
+  fn receive_behind_a_shutdown(rig, SIZES) {
+    rig.shelve(8);
+    rig.lend(0..8);
+    let ends = [("a pair", false), ("TCP", true)];
+    let ends = ends.iter().flat_map(|end| [(end, true), (end, false)]);
+    for (number, (&(what, tcp), comes_first)) in (0..).step_by(3).zip(ends) {
+      rig.note(format!("{what}, and the receive comes first: {comes_first}"));
+      let (near, far) = if tcp { rig.world.connection() } else { rig.world.pair() };
+      let fd = rig.world.number(&near);
+      if comes_first {
+        rig.push(entry::receive(fd, 0, true, number));
+        rig.turn();
+      }
+      rig.world.send(&far, b"abc");
+      rig.world.wait_until(&near, PollFlags::IN);
+      rig.world.shutdown(&near, Shutdown::Read).unwrap();
+      if !comes_first {
+        rig.push(entry::receive(fd, 0, true, number));
+      }
+      rig.turn();
+      rig.reap();
+      rig.push(entry::receive(fd, 0, true, number + 1));
+      rig.turn();
+      rig.reap();
+      rig.push(entry::cancel(number, number + 2));
+      rig.turn();
+      rig.reap();
+    }
+  }
+
+  /// A connect is over when the connection is there, or when it is clear that it
+  /// will not be.
+  fn connect(rig, SIZES) {
+    let listener = rig.world.listener();
+    let to = rig.world.address(&listener);
+    let near = rig.world.socket();
+    rig.connect(&near, to, 0, 1);
+    rig.enter(1, None);
+    rig.reap();
+    let far = rig.world.accept(&listener);
+    let fd = rig.world.number(&near);
+    let bytes = b"abc".to_vec();
+    rig.push(send(fd, &bytes, 2));
+    rig.turn();
+    rig.reap();
+    rig.world.wait_until(&far, PollFlags::IN);
+    let got = rig.world.read(&far, 9);
+    rig.note(format!("got: {got:?}"));
+    rig.connect(&near, to, 1, 3);
+    rig.turn();
+    rig.reap();
+    // Nobody listens there any more.
+    drop(listener);
+    let other = rig.world.socket();
+    rig.connect(&other, to, 2, 4);
+    rig.enter(1, None);
+    rig.reap();
+    let counter = rig.world.new_counter();
+    rig.connect(&counter, to, 3, 5);
+    rig.turn();
+    rig.reap();
+  }
+
+  /// A connect waits while nobody answers, and a cancel ends it.
+  fn cancel_of_a_connect(rig, SIZES) {
+    let listener = rig.world.full_listener();
+    let to = rig.world.address(&listener);
+    let near = rig.world.socket();
+    rig.connect(&near, to, 0, 1);
+    rig.enter(1, Some(BRIEFLY));
+    rig.reap();
+    rig.push(entry::cancel(1, 2));
+    rig.turn();
+    rig.reap();
+  }
+
+  /// Without a connection a send and a receive fail, and no buffer is lost. Behind a
+  /// connect they wait for it. A second connect is one too many, also when the first
+  /// was cancelled.
+  fn before_the_connection(rig, SIZES) {
+    let listener = rig.world.full_listener();
+    let to = rig.world.address(&listener);
+    let near = rig.world.socket();
+    let fd = rig.world.number(&near);
+    let bytes = b"abc".to_vec();
+    let mut place = Box::new([0; 8]);
+    rig.push(send(fd, &bytes, 1));
+    rig.push(read(fd, &mut place, false, 2));
+    rig.turn();
+    rig.reap();
+    rig.push(read(fd, &mut place, true, 3));
+    rig.turn();
+    rig.reap();
+    rig.shelve(4);
+    rig.lend(0..4);
+    for goes_on in [true, false] {
+      rig.push(entry::receive(fd, 0, goes_on, 9));
+      rig.turn();
+      rig.reap();
+    }
+    rig.connect(&near, to, 0, 4);
+    rig.push(send(fd, &bytes, 5));
+    rig.push(entry::receive(fd, 0, true, 6));
+    rig.enter(1, Some(BRIEFLY));
+    rig.reap();
+    rig.connect(&near, to, 1, 7);
+    rig.turn();
+    rig.reap();
+    for number in 4..7 {
+      rig.push(entry::cancel(number, 10 + number));
+    }
+    rig.turn();
+    rig.reap();
+    rig.connect(&near, to, 2, 8);
+    rig.turn();
+    rig.reap();
+  }
+
+  /// A send and a receive that come right behind a connect go on when the connection
+  /// is there.
+  fn right_behind_a_connect(rig, SIZES) {
+    let listener = rig.world.listener();
+    let to = rig.world.address(&listener);
+    let near = rig.world.socket();
+    let fd = rig.world.number(&near);
+    let bytes = b"abc".to_vec();
+    let mut place = Box::new([0; 8]);
+    rig.connect(&near, to, 0, 1);
+    rig.push(send(fd, &bytes, 2));
+    rig.push(read(fd, &mut place, false, 3));
+    rig.enter(2, None);
+    rig.reap();
+    let far = rig.world.accept(&listener);
+    rig.world.wait_until(&far, PollFlags::IN);
+    let got = rig.world.read(&far, 9);
+    rig.note(format!("got: {got:?}"));
+    rig.world.send(&far, b"def");
+    rig.enter(1, None);
+    rig.reap();
+    rig.note(format!("read: {:?}", &place[..3]));
+  }
+
   /// What the kernel wants of a group.
   fn refused_groups(rig, SIZES) {
     rig.shelve(4);
@@ -1319,8 +1682,12 @@ impl<W: World> Stage<W> {
   }
 
   fn adopt_one_of(&mut self, (near, far): (W::Fd, W::Fd)) -> (Key, W::Fd) {
+    (self.adopt_end(near), far)
+  }
+
+  fn adopt_end(&mut self, near: W::Fd) -> Key {
     match self.ring().adopt(near) {
-      Ok(socket) => (socket, far),
+      Ok(socket) => socket,
       Err(_) => panic!("the ring has no place left"),
     }
   }
@@ -1363,6 +1730,21 @@ impl<W: World> Stage<W> {
     self.ring().recv(socket, 0, token).unwrap()
   }
 
+  /// Sends `bytes` on `socket`.
+  fn send(&mut self, socket: Key, bytes: impl Into<TxBuf>, token: u64) -> Key {
+    match self.ring().send(socket, bytes.into(), token) {
+      Ok(op) => op,
+      Err((error, _)) => panic!("{error}"),
+    }
+  }
+
+  /// Notes what `far` has received by now. There has to be something.
+  fn read(&mut self, far: &W::Fd) {
+    self.world.wait_until(far, PollFlags::IN);
+    let got = self.world.read(far, 100);
+    self.note(format!("got: {:?}", String::from_utf8_lossy(&got)));
+  }
+
   /// Gives the ring back the oldest buffer that the script holds.
   fn give_back(&mut self) {
     if let Some(lease) = self.held.pop_front() {
@@ -1389,6 +1771,12 @@ impl<W: World> Stage<W> {
     let (class, _) = self.pool.classes().next().unwrap();
     let free = self.pool.stats(class).unwrap().free();
     self.note(format!("free slots: {free}"));
+  }
+
+  /// How many buffers the kernel can have, and how many are doubtful.
+  fn buffers(&mut self) {
+    let (lent, doubtful) = self.ring().buffers();
+    self.note(format!("buffers: {lent} lent, {doubtful} doubtful"));
   }
 
   /// Reads every event. Those of the operations are noted by their numbers,
@@ -1424,6 +1812,20 @@ impl<W: World> Stage<W> {
           }
           Err(errno) => (token, format!("accepts nobody: {}", name(errno))),
         },
+        Happened::Connected { token, result } => match result {
+          Ok(()) => (token, "connects".to_owned()),
+          Err(errno) => (token, format!("does not connect: {}", name(errno))),
+        },
+        Happened::Sent {
+          token,
+          sent,
+          failed,
+          bytes,
+        } => {
+          let failed = failed.map(|errno| format!(", and fails with {}", name(errno)));
+          let (all, failed) = (bytes.data().len(), failed.unwrap_or_default());
+          (token, format!("has sent {sent} of {all}{failed}"))
+        }
         Happened::Closed { token } => {
           others.push(format!("closed {token}"));
           continue;
@@ -1611,6 +2013,7 @@ ring_scripts! {
         stage.turn(Wait::up_to(BRIEFLY));
         stage.events();
       }
+      stage.buffers();
       stage.give_back();
     }
   }
@@ -1628,6 +2031,7 @@ ring_scripts! {
       stage.turn(Wait::up_to(BRIEFLY));
       stage.events();
     }
+    stage.buffers();
   }
 
   /// Which ones have to wait depends on the kernel.
@@ -1684,6 +2088,179 @@ ring_scripts! {
     stage.world.send(&unix_far, b"late");
     stage.turn(Wait::forever());
     stage.ring().cancel(fourth);
+    stage.events();
+  }
+
+  /// What has come in goes out again, and something else behind it. A socket takes
+  /// one send at a time.
+  fn ring_send(stage, 8) {
+    for (socket, far) in [stage.adopt(), stage.adopt_tcp()] {
+      stage.recv(socket, 1);
+      stage.turn(Wait::now());
+      stage.world.send(&far, b"echo");
+      stage.turn(Wait::forever());
+      stage.events();
+      let lease = stage.held.pop_front().unwrap();
+      let sends = [TxBuf::Received(RxBuf::new(lease, 0)), b", and more".to_vec().into()];
+      for (token, bytes) in (2..).zip(sends) {
+        stage.send(socket, bytes, token);
+        let refused = stage.ring().send(socket, vec![0].into(), 9);
+        let refused = refused.map_err(|(error, _)| error);
+        stage.note(format!("another one: {refused:?}"));
+        stage.turn(Wait::forever());
+        stage.events();
+      }
+      stage.read(&far);
+      stage.ring().close(socket, 4);
+      stage.turn(Wait::forever());
+      stage.events();
+    }
+  }
+
+  /// A send waits until the peer has read enough. One that is cancelled meanwhile, or
+  /// whose socket is closed, has sent nothing.
+  fn ring_send_waits(stage, 8) {
+    let (near, far) = stage.world.pair();
+    stage.world.fill(&near);
+    let (socket, far) = stage.adopt_one_of((near, far));
+    let first = stage.send(socket, b"abc".to_vec(), 1);
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    stage.ring().cancel(first);
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.send(socket, b"def".to_vec(), 2);
+    stage.turn(Wait::now());
+    stage.events();
+    stage.world.read(&far, usize::MAX);
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.read(&far);
+    stage.world.fill(stage.ring.as_ref().unwrap().descriptor(socket).unwrap());
+    stage.send(socket, b"ghi".to_vec(), 3);
+    stage.turn(Wait::now());
+    stage.ring().close(socket, 4);
+    stage.turn(Wait::forever());
+    stage.events();
+  }
+
+  /// A send that is longer than what a socket holds goes out in parts, and arrives
+  /// whole. How many parts there are depends on the kernel.
+  fn ring_send_long(stage, 8) {
+    let ends = [stage.adopt(), stage.adopt_tcp()];
+    let len = if cfg!(miri) { 30_000 } else { 3_000_000 };
+    let bytes: Vec<u8> = (0..len).map(|at: u32| (at / 7) as u8).collect();
+    for (token, (socket, far)) in (1..).zip(ends) {
+      stage.send(socket, bytes.clone(), token);
+      let (mut got, mut count) = (Vec::new(), None);
+      while count.is_none() || got.len() < bytes.len() {
+        stage.ring().turn(Wait::up_to(BRIEFLY)).unwrap();
+        while let Some(happened) = stage.ring().next() {
+          let Happened::Sent { sent, failed: None, .. } = happened else {
+            panic!("not sent: {happened:?}");
+          };
+          count = Some(sent);
+        }
+        got.extend(stage.world.read(&far, 100_000));
+      }
+      stage.note(format!("sent: {count:?}, and all of it arrives: {}", got == bytes));
+    }
+  }
+
+  /// One direction of a connection ends, and the other goes on.
+  fn ring_shutdown(stage, 8) {
+    for (socket, far) in [stage.adopt(), stage.adopt_tcp()] {
+      stage.recv(socket, 1);
+      stage.turn(Wait::now());
+      let answer = stage.ring().shutdown(socket, Shutdown::Write);
+      let ends = stage.world.ends(&far);
+      stage.note(format!("shut down: {answer:?}, the far end sees the end: {ends}"));
+      stage.send(socket, b"late".to_vec(), 2);
+      stage.turn(Wait::forever());
+      stage.events();
+      stage.world.send(&far, b"still here");
+      stage.turn(Wait::forever());
+      stage.events();
+      stage.give_back();
+      drop(far);
+      stage.turn(Wait::forever());
+      stage.events();
+    }
+  }
+
+  /// With both directions the receive of a socket ends, and nothing more goes out.
+  fn ring_shutdown_of_both(stage, 8) {
+    for (socket, far) in [stage.adopt(), stage.adopt_tcp()] {
+      stage.recv(socket, 1);
+      stage.turn(Wait::now());
+      stage.events();
+      let answer = stage.ring().shutdown(socket, Shutdown::Both);
+      let ends = stage.world.ends(&far);
+      stage.note(format!("shut down: {answer:?}, the far end sees the end: {ends}"));
+      stage.send(socket, b"late".to_vec(), 2);
+      for _ in 0..2 {
+        stage.turn(Wait::up_to(BRIEFLY));
+        stage.events();
+      }
+    }
+  }
+
+  /// Bytes are there when this side ends the direction in which they came. A receive
+  /// that comes after that hands them over, and finds the end.
+  fn ring_receive_behind_a_shutdown(stage, 8) {
+    for how in [Shutdown::Read, Shutdown::Both] {
+      for (socket, far) in [stage.adopt(), stage.adopt_tcp()] {
+        stage.world.send(&far, b"abc");
+        stage.wait_until(socket, PollFlags::IN);
+        let answer = stage.ring().shutdown(socket, how);
+        stage.note(format!("shut down: {answer:?}"));
+        stage.recv(socket, 1);
+        for _ in 0..2 {
+          stage.turn(Wait::up_to(BRIEFLY));
+          stage.events();
+          stage.give_back();
+        }
+      }
+    }
+  }
+
+  /// A client. It connects, asks, and receives the answer. Another one finds nobody,
+  /// and a third is closed while it waits.
+  fn ring_connect(stage, 8) {
+    let listener = stage.world.listener();
+    let to = stage.world.address(&listener);
+    let near = stage.world.socket();
+    let socket = stage.adopt_end(near);
+    stage.ring().connect(socket, to, 1).unwrap();
+    stage.turn(Wait::forever());
+    stage.events();
+    let far = stage.world.accept(&listener);
+    stage.recv(socket, 2);
+    stage.send(socket, b"request".to_vec(), 3);
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.read(&far);
+    stage.world.send(&far, b"answer");
+    stage.turn(Wait::forever());
+    stage.events();
+    stage.give_back();
+
+    drop(listener);
+    let near = stage.world.socket();
+    let nobody = stage.adopt_end(near);
+    stage.ring().connect(nobody, to, 4).unwrap();
+    stage.turn(Wait::forever());
+    stage.events();
+
+    let full = stage.world.full_listener();
+    let to = stage.world.address(&full);
+    let near = stage.world.socket();
+    let waits = stage.adopt_end(near);
+    stage.ring().connect(waits, to, 5).unwrap();
+    stage.turn(Wait::up_to(BRIEFLY));
+    stage.events();
+    stage.ring().close(waits, 6);
+    stage.turn(Wait::forever());
     stage.events();
   }
 

@@ -41,6 +41,19 @@ fn read(fields: &Addresses, index: u32) -> Option<SocketAddr> {
   unsafe { fields.read(index) }
 }
 
+/// Reads the field at `index` as a connect does.
+fn written(fields: &Addresses, index: u32) -> Option<Vec<u8>> {
+  // SAFETY: there is no kernel here.
+  let (address, len) = unsafe { fields.written(index) }?;
+  let bytes = (0..len as usize).map(|offset| {
+    // SAFETY: the offset lies inside the address.
+    let at = unsafe { address.add(offset) };
+    // SAFETY: as above, and the field is whole from the start.
+    unsafe { at.read() }
+  });
+  Some(bytes.collect())
+}
+
 #[test]
 fn an_address_comes_back_as_it_was() {
   let mut fields = Addresses::new(3).unwrap();
@@ -58,6 +71,24 @@ fn an_address_comes_back_as_it_was() {
   // Nobody has written to its neighbours.
   assert_eq!((read(&fields, 0), read(&fields, 2)), (None, None));
   fields.hold(false);
+}
+
+#[test]
+fn an_address_goes_out_as_the_kernel_writes_it() {
+  let fields = Addresses::new(2).unwrap();
+  let addresses: [SocketAddr; 3] = [
+    "[2001:db8::7]:443".parse().unwrap(),
+    // Nothing is left of the one before it, which is longer.
+    "192.0.2.7:65535".parse().unwrap(),
+    SocketAddrV6::new(Ipv6Addr::LOCALHOST, 1, 0x0A0B_0C0D, 7).into(),
+  ];
+  for address in addresses {
+    // SAFETY: there is no kernel here.
+    unsafe { fields.write(0, address) };
+    assert_eq!(written(&fields, 0), Some(bytes_of(address)));
+    assert_eq!(read(&fields, 0), Some(address));
+  }
+  assert_eq!(written(&fields, 1), Some(Vec::new()));
 }
 
 /// The kernel gives the whole length, also of an address that did not fit.
@@ -94,5 +125,8 @@ fn a_field_that_is_not_there_is_none() {
   let fields = Addresses::new(1).unwrap();
   // SAFETY: there is no kernel here.
   assert!(unsafe { fields.ready(1) }.is_none());
-  assert_eq!(read(&fields, 1), None);
+  // SAFETY: as above.
+  unsafe { fields.write(1, "192.0.2.7:80".parse().unwrap()) };
+  assert_eq!((read(&fields, 1), written(&fields, 1)), (None, None));
+  assert_eq!(written(&fields, 0), Some(Vec::new()));
 }

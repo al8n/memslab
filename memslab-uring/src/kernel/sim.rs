@@ -8,13 +8,15 @@
 //!
 //! # What it knows
 //!
-//! - Five operations: `NOP`, `POLL_ADD`, `ASYNC_CANCEL`, `ACCEPT` and `RECV`. A
-//!   `RECV` puts what it gets into memory that the entry names, or into the
-//!   buffers of a group. Into those it can go on.
-//! - Three kinds of file: a counter, as `eventfd(2)` makes, one end of a stream,
-//!   of TCP or of a pair of Unix sockets, and a listener. A file lives while a
-//!   descriptor or a request holds it, or while a listener has it for a later
-//!   accept.
+//! - Seven operations: `NOP`, `POLL_ADD`, `ASYNC_CANCEL`, `ACCEPT`, `CONNECT`,
+//!   `RECV` and `SEND`. A `RECV` puts what it gets into memory that the entry
+//!   names, or into the buffers of a group. Into those it can go on.
+//! - Four kinds of file: a counter, as `eventfd(2)` makes, one end of a stream, of
+//!   TCP or of a pair of Unix sockets, a listener, and a socket without a
+//!   connection. A file lives while a descriptor or a request holds it, or while a
+//!   listener has it for a later accept.
+//! - A stream holds so many bytes that a ring has sent and the other end has not
+//!   read. A test's own sends always fit.
 //! - Time passes only while a call waits.
 //!
 //! A wait that nothing would ever end is a panic here, because a real one would
@@ -25,13 +27,15 @@
 //! By itself it does what the real kernel does when nothing is in its way. A
 //! test can give it [choices](Sim::choose): then it takes entries in part,
 //! finishes operations in another order, and posts what ends them in yet another,
-//! lets a wait end early, tries an operation again when a cancel looks for it, or
-//! ends a receive for a reason of its own.
+//! lets a wait end early, tries an operation again when a cancel looks for it, ends
+//! a receive or a send for a reason of its own, or takes fewer bytes than there is
+//! room for.
 
 use core::{
   alloc::Layout,
   cell::RefCell,
   ffi::c_void,
+  net::{Ipv4Addr, SocketAddr},
   ptr::NonNull,
   sync::atomic::{AtomicU32, Ordering},
   time::Duration,
@@ -39,6 +43,7 @@ use core::{
 use std::{
   alloc::{alloc_zeroed, dealloc, handle_alloc_error},
   collections::{BTreeMap, VecDeque},
+  net::Shutdown,
   os::fd::RawFd,
   rc::Rc,
   thread::{self, ThreadId},
@@ -49,7 +54,7 @@ use rustix::{
   io::Errno,
   io_uring::{
     IoringAsyncCancelFlags, IoringCqeFlags, IoringEnterFlags, IoringFeatureFlags, IoringOp,
-    IoringRecvFlags, IoringRegisterOp, IoringSetupFlags, IoringSqFlags, IoringSqeFlags,
+    IoringRecvFlags, IoringRegisterOp, IoringSetupFlags, IoringSqFlags, IoringSqeFlags, SendFlags,
     SocketFlags, io_uring_buf_reg, io_uring_params, io_uring_sqe,
   },
   thread::CpuSet,
@@ -313,8 +318,14 @@ impl Sim {
     let orphans = core::mem::take(&mut world.orphans);
     for request in &orphans {
       match request.wanted {
-        Wanted::Ready(_) => {}
+        // A connect has read its address when it began.
+        Wanted::Ready(_) | Wanted::Peer { .. } => {}
         Wanted::Bytes { into, len, .. } => scribble(into, len),
+        Wanted::Space { from, len } => {
+          // SAFETY: the ring has to keep the bytes for as long as the send has not
+          // completed, and it never has.
+          drop(unsafe { copy(from, len) });
+        }
         Wanted::Buffers { group, .. } => {
           let buffers = world.orphaned.get_mut(&group).expect("its group");
           while let Some(Lent { at, len, .. }) = buffers.next() {
@@ -405,8 +416,51 @@ impl Sim {
 
   /// A new listener, without a connection: for TCP, or for Unix sockets.
   pub(crate) fn listener(&self, tcp: bool) -> SimFd {
-    let waiting = VecDeque::new();
-    self.fd(Kind::Listener { waiting, tcp })
+    self.listener_for(usize::MAX, tcp)
+  }
+
+  /// A new listener that has room for so many connections. Those that come then
+  /// have to wait until one is accepted.
+  pub(crate) fn listener_for(&self, room: usize, tcp: bool) -> SimFd {
+    // Every listener has a port of its own.
+    let port = 1024 + self.0.borrow().files.all.len() as u16;
+    self.fd(Kind::Listener {
+      waiting: VecDeque::new(),
+      tcp,
+      room,
+      address: (Ipv4Addr::LOCALHOST, port).into(),
+    })
+  }
+
+  /// Where a listener listens.
+  pub(crate) fn address(&self, listener: &SimFd) -> SocketAddr {
+    let world = self.0.borrow();
+    let id = world.files.find(listener.number).expect("an open listener");
+    match world.files.all[id].kind {
+      Kind::Listener { address, .. } => address,
+      _ => panic!("not a listener"),
+    }
+  }
+
+  /// A TCP socket without a connection.
+  pub(crate) fn socket(&self) -> SimFd {
+    self.fd(Kind::Unconnected)
+  }
+
+  /// Accepts the oldest connection that waits in a listener.
+  pub(crate) fn accept(&self, listener: &SimFd) -> SimFd {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(listener.number).expect("an open listener");
+    let Kind::Listener { waiting, .. } = &mut world.files.all[id].kind else {
+      panic!("not a listener");
+    };
+    let (near, _) = waiting.pop_front().expect("a connection");
+    let number = world.files.describe(near);
+    drop(world);
+    SimFd {
+      number,
+      kernel: self.clone(),
+    }
   }
 
   /// Connects to a listener, from `address`: the bytes of a `sockaddr`. Returns
@@ -415,7 +469,7 @@ impl Sim {
     let mut world = self.0.borrow_mut();
     let id = world.files.find(listener.number).expect("an open listener");
     let near = world.files.all.len();
-    let Kind::Listener { waiting, tcp } = &mut world.files.all[id].kind else {
+    let Kind::Listener { waiting, tcp, .. } = &mut world.files.all[id].kind else {
       panic!("not a listener");
     };
     waiting.push_back((near, address.to_vec()));
@@ -477,6 +531,35 @@ impl Sim {
     world.wake();
   }
 
+  /// Sends from one end of a stream until the other one has no room.
+  pub(crate) fn fill(&self, end: &SimFd) {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(end.number).expect("an open end");
+    let Kind::Stream { peer, .. } = world.files.all[id].kind else {
+      panic!("not a stream");
+    };
+    if let Kind::Stream { inbox, .. } = &mut world.files.all[peer].kind {
+      let len = inbox.len().max(SPACE);
+      inbox.resize(len, b'.');
+    }
+    world.files.changed.push(peer);
+    world.wake();
+  }
+
+  /// Reads up to `most` bytes from one end of a stream.
+  pub(crate) fn read(&self, end: &SimFd, most: usize) -> Vec<u8> {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(end.number).expect("an open end");
+    let Kind::Stream { inbox, peer, .. } = &mut world.files.all[id].kind else {
+      panic!("not a stream");
+    };
+    let (count, peer) = (most.min(inbox.len()), *peer);
+    let bytes = inbox.drain(..count).collect();
+    world.files.changed.push(peer);
+    world.wake();
+    bytes
+  }
+
   /// Closes one end of a TCP connection, and resets it for the other.
   pub(crate) fn reset(&self, end: SimFd) {
     let mut world = self.0.borrow_mut();
@@ -487,8 +570,8 @@ impl Sim {
     else {
       panic!("not TCP");
     };
-    if let Kind::Stream { gone, .. } = &mut world.files.all[peer].kind {
-      *gone = Some(Gone::Reset);
+    if let Kind::Stream { gone, broken, .. } = &mut world.files.all[peer].kind {
+      (*gone, *broken) = (Some(Gone::Reset), true);
     }
     // The peer is woken twice: its state has changed, and it has an error. The
     // other time is when the descriptor closes, behind this.
@@ -502,6 +585,23 @@ impl Sim {
     let id = world.files.find(end.number).expect("an open end");
     matches!(&world.files.all[id].kind,
       Kind::Stream { inbox, gone: Some(_), .. } if inbox.is_empty())
+  }
+
+  /// How many bytes one end of a stream has not read.
+  pub(crate) fn unread(&self, end: &SimFd) -> usize {
+    let world = self.0.borrow();
+    let id = world.files.find(end.number).expect("an open end");
+    match &world.files.all[id].kind {
+      Kind::Stream { inbox, .. } => inbox.len(),
+      _ => panic!("not a stream"),
+    }
+  }
+
+  /// Whether the other end of a stream is closed.
+  pub(crate) fn is_alone(&self, end: &SimFd) -> bool {
+    let world = self.0.borrow();
+    let id = world.files.find(end.number).expect("an open end");
+    matches!(&world.files.all[id].kind, Kind::Stream { deaf: true, .. })
   }
 }
 
@@ -735,8 +835,33 @@ impl Kernel for Sim {
     let id = world.files.find(fd.number).expect("an open descriptor");
     match world.files.all[id].kind {
       Kind::Stream { tcp, .. } | Kind::Listener { tcp, .. } => tcp,
+      Kind::Unconnected | Kind::Connecting => true,
       Kind::Counter(_) | Kind::Ring => false,
     }
+  }
+
+  fn shutdown(&self, fd: &SimFd, how: Shutdown) -> Result<(), Errno> {
+    let mut world = self.0.borrow_mut();
+    let id = world.files.find(fd.number).expect("an open descriptor");
+    let (peer, tcp) = match world.files.all[id].kind {
+      Kind::Stream { peer, tcp, .. } => (peer, tcp),
+      Kind::Unconnected => return Err(Errno::NOTCONN),
+      Kind::Connecting | Kind::Listener { .. } => panic!("this shutdown is not simulated"),
+      Kind::Counter(_) | Kind::Ring => return Err(Errno::NOTSOCK),
+    };
+    if how != Shutdown::Read {
+      world.files.send_no_more(id);
+      world.files.find_the_end(peer, Gone::Closed);
+    }
+    if how != Shutdown::Write {
+      world.files.find_the_end(id, Gone::Unheard);
+      // TCP does not tell the other side that nobody reads any more.
+      if !tcp {
+        world.files.send_no_more(peer);
+      }
+    }
+    world.wake();
+    Ok(())
   }
 
   unsafe fn own(&self, number: RawFd) -> SimFd {
@@ -753,13 +878,18 @@ impl Kernel for Sim {
 const PAGE: usize = 4096;
 
 /// The operations that this kernel has.
-const OPERATIONS: [IoringOp; 5] = [
+const OPERATIONS: [IoringOp; 7] = [
   IoringOp::Nop,
   IoringOp::PollAdd,
   IoringOp::AsyncCancel,
   IoringOp::Recv,
   IoringOp::Accept,
+  IoringOp::Send,
+  IoringOp::Connect,
 ];
+
+/// How many bytes one end of a stream holds before the other one has to wait.
+const SPACE: usize = 6000;
 
 /// Writes over the `len` bytes at `at`, as a request does that outlives its ring.
 /// Whoever has freed them is caught.
@@ -896,8 +1026,12 @@ enum Kind {
     /// The other end, which is a file too.
     peer: usize,
     inbox: VecDeque<u8>,
-    /// How the other end has gone, if it has.
+    /// How the other end has gone, if it has, or that it sends no more.
     gone: Option<Gone>,
+    /// Whether the other end is closed, so that nobody will read what comes.
+    deaf: bool,
+    /// Whether a send fails.
+    broken: bool,
     /// Whether it is TCP, and not a Unix socket.
     tcp: bool,
   },
@@ -905,27 +1039,47 @@ enum Kind {
     /// The connections that wait to be accepted: this side's end of each, and
     /// the address of the other side.
     waiting: VecDeque<(usize, Vec<u8>)>,
+    /// How many it has room for.
+    room: usize,
+    address: SocketAddr,
     tcp: bool,
   },
+  /// A TCP socket without a connection.
+  Unconnected,
+  /// One that has asked for a connection, and has no answer. It stays so if the
+  /// connect is cancelled.
+  Connecting,
   Ring,
 }
 
-/// How the other end of a stream has gone.
+/// Why there is an end behind the last bytes of a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gone {
-  /// It is closed. A read finds the end.
+  /// The other end is closed. A read finds the end.
   Closed,
   /// It has reset the connection. The next read behind the last bytes fails, and
   /// the ones after that find the end.
   Reset,
+  /// It may still be there, but this end wants nothing more. A read finds the end.
+  Unheard,
 }
 
 impl Gone {
   /// What a read finds behind the last bytes.
   fn read(gone: &mut Self) -> Result<i32, Errno> {
-    match core::mem::replace(gone, Self::Closed) {
-      Self::Closed => Ok(0),
-      Self::Reset => Err(Errno::CONNRESET),
+    match *gone {
+      Self::Closed | Self::Unheard => Ok(0),
+      Self::Reset => {
+        *gone = Self::Closed;
+        Err(Errno::CONNRESET)
+      }
+    }
+  }
+
+  /// Notes what has happened now. The first thing that the other end does counts.
+  fn note(gone: &mut Option<Self>, now: Self) {
+    if matches!(gone, None | Some(Self::Unheard)) {
+      *gone = Some(now);
     }
   }
 }
@@ -937,6 +1091,8 @@ impl Kind {
       peer,
       inbox: VecDeque::new(),
       gone: None,
+      deaf: false,
+      broken: false,
       tcp,
     }
   }
@@ -981,10 +1137,23 @@ impl Files {
       return;
     }
     match &mut self.all[id].kind {
-      Kind::Stream { peer, .. } => {
-        let peer = *peer;
-        if let Kind::Stream { gone, .. } = &mut self.all[peer].kind {
-          gone.get_or_insert(Gone::Closed);
+      Kind::Stream { peer, inbox, .. } => {
+        // Whoever closes an end without having read all resets the connection.
+        let (peer, how) = (
+          *peer,
+          if inbox.is_empty() {
+            Gone::Closed
+          } else {
+            Gone::Reset
+          },
+        );
+        if let Kind::Stream {
+          gone, deaf, broken, ..
+        } = &mut self.all[peer].kind
+        {
+          Gone::note(gone, how);
+          *deaf = true;
+          *broken |= how == Gone::Reset;
         }
         self.changed.push(peer);
       }
@@ -993,8 +1162,47 @@ impl Files {
           self.release(near);
         }
       }
-      Kind::Counter(_) | Kind::Ring => {}
+      Kind::Counter(_) | Kind::Unconnected | Kind::Connecting | Kind::Ring => {}
     }
+  }
+
+  /// What this end of a stream sends from now on fails.
+  fn send_no_more(&mut self, id: usize) {
+    if let Kind::Stream { broken, .. } = &mut self.all[id].kind {
+      *broken = true;
+    }
+    self.changed.push(id);
+  }
+
+  /// There is an end behind what has come in at this end of a stream.
+  fn find_the_end(&mut self, id: usize, why: Gone) {
+    if let Kind::Stream { gone, .. } = &mut self.all[id].kind {
+      Gone::note(gone, why);
+    }
+    self.changed.push(id);
+  }
+
+  /// Whether what this end of a stream sends fails.
+  fn sends_no_more(&self, id: usize) -> bool {
+    matches!(self.all[id].kind, Kind::Stream { broken: true, .. })
+  }
+
+  /// The open listener at `address`.
+  fn listener(&self, address: SocketAddr) -> Option<usize> {
+    self.all.iter().position(|file| {
+      let here = matches!(&file.kind, Kind::Listener { address: it, .. } if *it == address);
+      here && file.holders > 0
+    })
+  }
+
+  /// Whether a listener has room for another connection.
+  fn takes_one_more(&self, listener: usize) -> bool {
+    matches!(&self.all[listener].kind, Kind::Listener { waiting, room, .. } if waiting.len() < *room)
+  }
+
+  /// Whether one end of a stream has room for what the other one sends.
+  fn has_room(&self, id: usize) -> bool {
+    matches!(&self.all[id].kind, Kind::Stream { inbox, .. } if inbox.len() < SPACE)
   }
 
   /// What `poll(2)` would say about a file.
@@ -1002,19 +1210,39 @@ impl Files {
     match &self.all[id].kind {
       Kind::Counter(0) => PollFlags::OUT,
       Kind::Counter(_) => PollFlags::IN | PollFlags::OUT,
-      Kind::Stream { inbox, gone, .. } => {
-        let end = PollFlags::IN | PollFlags::RDHUP | PollFlags::HUP;
+      Kind::Stream {
+        inbox,
+        gone,
+        peer,
+        deaf,
+        broken,
+        tcp,
+      } => {
+        // TCP cannot know that the other end is closed, and not only silent.
+        let hang_up = if *broken || *deaf && !*tcp {
+          PollFlags::HUP
+        } else {
+          PollFlags::empty()
+        };
+        let end = PollFlags::IN | PollFlags::RDHUP | hang_up;
         let more = match gone {
           Some(Gone::Reset) => end | PollFlags::ERR,
-          Some(Gone::Closed) => end,
+          Some(Gone::Closed | Gone::Unheard) => end,
           None if inbox.is_empty() => PollFlags::empty(),
           None => PollFlags::IN,
         };
-        more | PollFlags::OUT
+        // A Unix socket whose own direction has ended does not say that it is ready
+        // for a send. TCP does.
+        if *deaf || *broken && *tcp || self.has_room(*peer) {
+          more | PollFlags::OUT
+        } else {
+          more
+        }
       }
+      Kind::Unconnected => PollFlags::OUT | PollFlags::HUP,
       Kind::Listener { waiting, .. } if waiting.is_empty() => PollFlags::empty(),
       Kind::Listener { .. } => PollFlags::IN,
-      Kind::Ring => PollFlags::empty(),
+      Kind::Connecting | Kind::Ring => PollFlags::empty(),
     }
   }
 }
@@ -1140,6 +1368,15 @@ enum Wanted {
   Connection {
     address: *mut u8,
     len: *mut u32,
+  },
+  /// Room for bytes at `from`, `len` of them.
+  Space {
+    from: *const u8,
+    len: usize,
+  },
+  /// A connection to the listener at `to`.
+  Peer {
+    to: SocketAddr,
   },
 }
 
@@ -1347,7 +1584,7 @@ impl Engine {
       let entry = unsafe { at.read() };
       let names_a_file = matches!(
         entry.opcode,
-        IoringOp::PollAdd | IoringOp::Recv | IoringOp::Accept
+        IoringOp::PollAdd | IoringOp::Recv | IoringOp::Accept | IoringOp::Send | IoringOp::Connect
       );
       queued.push((entry.user_data.u64_(), names_a_file.then_some(entry.fd)));
     }
@@ -1499,6 +1736,55 @@ impl Engine {
           },
         ))
       }
+      IoringOp::Send => {
+        if fields.priority != 0 || fields.offset != 0 || fields.file != 0 {
+          return Err(Errno::INVAL);
+        }
+        fields.nothing_left_over(&["buffer"]);
+        assert_eq!(fields.flags, SendFlags::NOSIGNAL.bits());
+        let file = files.find(entry.fd).ok_or(Errno::BADF)?;
+        Ok(self.begin(
+          files,
+          Request {
+            user_data: entry.user_data.u64_(),
+            fd: entry.fd,
+            file,
+            wanted: Wanted::Space {
+              from: fields.pointer.cast_const(),
+              len: fields.len as usize,
+            },
+            state: State::Armed,
+            wakes: 0,
+          },
+        ))
+      }
+      IoringOp::Connect => {
+        if fields.len != 0 || fields.buffer != 0 || fields.flags != 0 || fields.file != 0 {
+          return Err(Errno::INVAL);
+        }
+        fields.nothing_left_over(&["priority"]);
+        let file = files.find(entry.fd).ok_or(Errno::BADF)?;
+        assert_eq!(fields.offset, 16, "only IPv4 is simulated");
+        // SAFETY: the entry names so many bytes, which can be read until its
+        // completion.
+        let address = unsafe { copy(fields.pointer.cast_const(), 16) };
+        let port = u16::from_be_bytes([address[2], address[3]]);
+        let ip: [u8; 4] = address[4..8].try_into().expect("four bytes");
+        assert_eq!(address[..2], 2_u16.to_ne_bytes());
+        Ok(self.begin(
+          files,
+          Request {
+            user_data: entry.user_data.u64_(),
+            fd: entry.fd,
+            file,
+            wanted: Wanted::Peer {
+              to: (ip, port).into(),
+            },
+            state: State::Armed,
+            wakes: 0,
+          },
+        ))
+      }
       other => unreachable!("{other:?} was refused before"),
     }
   }
@@ -1537,12 +1823,15 @@ impl Engine {
     let waits_first = match request.wanted {
       Wanted::Bytes { wait_first, .. } => wait_first,
       Wanted::Buffers { goes_on, .. } => !goes_on,
-      Wanted::Ready(_) | Wanted::Connection { .. } => false,
+      Wanted::Ready(_) | Wanted::Connection { .. } | Wanted::Space { .. } | Wanted::Peer { .. } => {
+        false
+      }
     };
     if waits_first {
       // It waits for its file, and only then tries. If the file is ready while
       // it settles down to wait, the try is work for the ring's next call.
-      if files.ready(request.file).contains(PollFlags::IN) {
+      let ready = files.ready(request.file);
+      if ready.intersects(with_trouble(PollFlags::IN)) {
         request.state = State::Retried;
         self.defer(id);
       }
@@ -1555,7 +1844,29 @@ impl Engine {
         request.wakes = 1;
         self.defer(id);
       }
-    } else if let Some(result) = attempt(files, &request) {
+    } else if let Wanted::Peer { to } = request.wanted {
+      let kind = &mut files.all[request.file].kind;
+      let refusal = match kind {
+        Kind::Unconnected => {
+          *kind = Kind::Connecting;
+          None
+        }
+        Kind::Connecting => Some(Errno::ALREADY),
+        Kind::Stream { .. } | Kind::Listener { .. } => Some(Errno::ISCONN),
+        Kind::Counter(_) | Kind::Ring => Some(Errno::NOTSOCK),
+      };
+      if let Some(errno) = refusal {
+        return Some(-errno.raw_os_error());
+      }
+      // The peer answers while it settles down to wait, unless the listener has no
+      // room.
+      if files.listener(to).is_none_or(|id| files.takes_one_more(id)) {
+        request.state = State::Retried;
+        self.defer(id);
+      }
+    } else if let Some(result) = self.attempt(files, &request) {
+      // Others can have waited for what it has done.
+      self.wake(files);
       return Some(result);
     } else if !matches!(request.wanted, Wanted::Ready(_)) && self.choices.rarely() {
       // Something has come after the first try, and will be gone when the kernel
@@ -1585,8 +1896,12 @@ impl Engine {
           Wanted::Bytes { .. } | Wanted::Buffers { .. } | Wanted::Connection { .. } => {
             with_trouble(PollFlags::IN)
           }
+          Wanted::Space { .. } | Wanted::Peer { .. } => with_trouble(PollFlags::OUT),
         };
-        if !ready.intersects(events) {
+        // The end of a direction wakes whoever waits, and names no event. The kernel
+        // then tries again what waits once, ready or not. So a send finds out.
+        let finds_out = matches!(request.wanted, Wanted::Space { .. });
+        if !ready.intersects(events) && !(finds_out && files.sends_no_more(file)) {
           continue;
         }
         request.wakes += 1;
@@ -1661,9 +1976,9 @@ impl Engine {
       (State::Woken(ready), Wanted::Ready(_)) => {
         Some(completed(request.user_data, Ok(i32::from(ready.bits()))))
       }
-      (State::Woken(_) | State::Retried, _) => {
-        attempt(files, &request).map(|result| completed(request.user_data, Ok(result)))
-      }
+      (State::Woken(_) | State::Retried, _) => self
+        .attempt(files, &request)
+        .map(|result| completed(request.user_data, Ok(result))),
     };
     match last {
       Some(completion) => {
@@ -1687,6 +2002,75 @@ impl Engine {
         (request.state, request.wakes) = (State::Armed, 0);
       }
     }
+  }
+
+  /// Tries an operation. Returns its result, or nothing if it has to wait.
+  fn attempt(&mut self, files: &mut Files, request: &Request) -> Option<i32> {
+    match request.wanted {
+      Wanted::Space { from, len } => self.send(files, request.file, from, len),
+      Wanted::Peer { to } => connect(files, request.file, to),
+      _ => attempt(files, request),
+    }
+  }
+
+  /// Takes the `len` bytes at `from` for the other end of a stream, or as many as
+  /// there is room for.
+  fn send(&mut self, files: &mut Files, file: usize, from: *const u8, len: usize) -> Option<i32> {
+    let refused = |errno: Errno| Some(-errno.raw_os_error());
+    let Kind::Stream {
+      peer,
+      gone,
+      deaf,
+      broken,
+      tcp,
+      ..
+    } = &mut files.all[file].kind
+    else {
+      return match files.all[file].kind {
+        // It waits for the connection.
+        Kind::Connecting => None,
+        Kind::Unconnected => refused(Errno::PIPE),
+        _ => refused(Errno::NOTSOCK),
+      };
+    };
+    if *broken {
+      // TCP tells whoever asks first that the connection was reset.
+      let reset = *tcp && *gone == Some(Gone::Reset);
+      if reset {
+        *gone = Some(Gone::Closed);
+      }
+      return refused(if reset { Errno::CONNRESET } else { Errno::PIPE });
+    }
+    if *deaf {
+      // TCP finds out only when the answer to these bytes comes.
+      *broken = !*tcp || len > 0;
+      return if *tcp {
+        Some(len as i32)
+      } else {
+        refused(Errno::PIPE)
+      };
+    }
+    let peer = *peer;
+    if len == 0 {
+      return Some(0);
+    }
+    if self.choices.rarely() {
+      return refused([Errno::INTR, Errno::NOMEM][self.choices.of(2)]);
+    }
+    if !files.has_room(peer) {
+      return None;
+    }
+    let Kind::Stream { inbox, .. } = &mut files.all[peer].kind else {
+      unreachable!("the other end is a stream too");
+    };
+    let mut count = len.min(SPACE - inbox.len());
+    if self.choices.rarely() {
+      count = 1 + self.choices.of(count);
+    }
+    // SAFETY: the entry names `len` bytes, which can be read until its completion.
+    inbox.extend(unsafe { copy(from, count) });
+    files.changed.push(peer);
+    Some(count as i32)
   }
 
   /// Lets a receive into the buffers of a group work.
@@ -1724,15 +2108,19 @@ impl Engine {
     // One round, and 32 more. Then the others have their turn.
     let rounds = if self.release.listens { 33 } else { u32::MAX };
     for _ in 0..rounds {
-      let Kind::Stream {
-        inbox, gone, tcp, ..
-      } = &mut files.all[request.file].kind
-      else {
+      let kind = &mut files.all[request.file].kind;
+      if matches!(kind, Kind::Counter(_) | Kind::Ring) {
         return over(Err(Errno::NOTSOCK));
-      };
+      }
       // It asks for a buffer first, and then looks whether there is something.
       let Some(buffer) = self.groups.get(&group).and_then(Buffers::next) else {
         return over(Err(Errno::NOBUFS));
+      };
+      let Kind::Stream {
+        inbox, gone, tcp, ..
+      } = kind
+      else {
+        return no_stream(kind).map_or(Pause::Empty, |errno| over(Err(errno)));
       };
       if inbox.is_empty() {
         return match gone {
@@ -1744,8 +2132,8 @@ impl Engine {
       // SAFETY: the ring has lent `len` bytes there, and `count` is no more.
       unsafe { fill(buffer.at, inbox.drain(..count)) };
       // If the other end is closed, TCP says that there is more behind the last
-      // bytes. After a reset it says that it is empty, and so does a Unix socket
-      // after any end.
+      // bytes. It says that it is empty after a reset, and before an end that its own
+      // side has set. A Unix socket says so before any end.
       let says_so = if *tcp {
         *gone != Some(Gone::Closed)
       } else {
@@ -1953,18 +2341,78 @@ fn with_trouble(events: PollFlags) -> PollFlags {
   }
 }
 
-/// Tries an operation. Returns its result, or nothing if it has to wait.
+/// What a receive finds at a file that is no stream: an error, or nothing, for
+/// which it waits.
+fn no_stream(kind: &Kind) -> Option<Errno> {
+  match kind {
+    Kind::Connecting => None,
+    Kind::Unconnected => Some(Errno::NOTCONN),
+    Kind::Counter(_) | Kind::Ring => Some(Errno::NOTSOCK),
+    Kind::Stream { .. } | Kind::Listener { .. } => panic!("this receive is not simulated"),
+  }
+}
+
+/// Connects the socket `file`, which has asked for it, to the listener at `to`.
+/// Returns the result, or nothing if the listener has no room.
+fn connect(files: &mut Files, file: usize, to: SocketAddr) -> Option<i32> {
+  let Some(listener) = files.listener(to) else {
+    files.all[file].kind = Kind::Unconnected;
+    files.changed.push(file);
+    return Some(-Errno::CONNREFUSED.raw_os_error());
+  };
+  if !files.takes_one_more(listener) {
+    return None;
+  }
+  let far = files.all.len();
+  files.all[file].kind = Kind::stream(far, true);
+  // The listener holds it.
+  files.all.push(File {
+    kind: Kind::stream(file, true),
+    holders: 1,
+  });
+  let mut from = 2_u16.to_ne_bytes().to_vec();
+  from.extend((40_000 + file as u16).to_be_bytes());
+  from.extend([127, 0, 0, 1]);
+  from.resize(16, 0);
+  if let Kind::Listener { waiting, .. } = &mut files.all[listener].kind {
+    waiting.push_back((far, from));
+  }
+  files.changed.extend([listener, file]);
+  Some(0)
+}
+
+/// Copies the `len` bytes at `from`.
+///
+/// # Safety
+///
+/// So many bytes can be read there, and nobody writes to them.
+unsafe fn copy(from: *const u8, len: usize) -> Vec<u8> {
+  (0..len)
+    .map(|index| {
+      // SAFETY: the caller's.
+      let place = unsafe { from.add(index) };
+      // SAFETY: the caller's.
+      unsafe { place.read() }
+    })
+    .collect()
+}
+
+/// Tries one of the operations that need no choice.
 fn attempt(files: &mut Files, request: &Request) -> Option<i32> {
   let (into, len) = match request.wanted {
     Wanted::Ready(events) => {
       let ready = files.ready(request.file) & events;
       return (!ready.is_empty()).then(|| i32::from(ready.bits()));
     }
-    Wanted::Buffers { .. } => unreachable!("it has a way of its own"),
+    Wanted::Buffers { .. } | Wanted::Space { .. } | Wanted::Peer { .. } => {
+      unreachable!("it has a way of its own")
+    }
     Wanted::Connection { address, len } => {
       let waiting = match &mut files.all[request.file].kind {
         Kind::Listener { waiting, .. } => waiting,
-        Kind::Stream { .. } => return Some(-Errno::INVAL.raw_os_error()),
+        Kind::Stream { .. } | Kind::Unconnected | Kind::Connecting => {
+          return Some(-Errno::INVAL.raw_os_error());
+        }
         Kind::Counter(_) | Kind::Ring => return Some(-Errno::NOTSOCK.raw_os_error()),
       };
       let (near, peer) = waiting.pop_front()?;
@@ -1980,8 +2428,9 @@ fn attempt(files: &mut Files, request: &Request) -> Option<i32> {
     }
     Wanted::Bytes { into, len, .. } => (into, len),
   };
-  let Kind::Stream { inbox, gone, .. } = &mut files.all[request.file].kind else {
-    return Some(-Errno::NOTSOCK.raw_os_error());
+  let kind = &mut files.all[request.file].kind;
+  let Kind::Stream { inbox, gone, .. } = kind else {
+    return no_stream(kind).map(|errno| -errno.raw_os_error());
   };
   if inbox.is_empty() {
     let end = Gone::read(gone.as_mut()?);
@@ -2047,6 +2496,7 @@ impl Fields {
         "flags" => u64::from(self.flags),
         "buffer" => u64::from(self.buffer),
         "file" => u64::from(self.file),
+        "priority" => u64::from(self.priority),
         other => unreachable!("no field is called {other}"),
       };
       assert_eq!(value, 0, "the field {name} is left over: {self:?}");

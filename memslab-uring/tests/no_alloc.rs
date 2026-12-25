@@ -6,15 +6,15 @@
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   cell::Cell,
-  net::{SocketAddr, TcpListener},
+  net::{Shutdown, SocketAddr, TcpListener},
   os::fd::OwnedFd,
   time::Duration,
 };
 
 use memslab::{ClassSpec, HeapFallback, LocalSlabPool, PoolConfig};
-use memslab_uring::{Event, RecvEnd, Ring, RingConfig, SubmitError, Wait};
+use memslab_uring::{Event, RecvEnd, Ring, RingConfig, SubmitError, TxBuf, Wait};
 use rustix::{
-  io::write,
+  io::{read, write},
   net::{AddressFamily, SocketFlags, SocketType, accept_with, connect, socket_with, socketpair},
 };
 
@@ -190,6 +190,82 @@ fn receiving_allocates_nothing() {
       ring.close(socket, round).unwrap();
       assert!(matches!(next(&mut ring), Event::Closed { token } if token == round));
     }
+  }
+  ring.finish(Duration::from_secs(1)).unwrap();
+  assert_eq!(COUNT.get(), before);
+}
+
+/// Sends of every kind: some that wait for room, some that go on, one that is
+/// cancelled, and one that comes back. The vector and the lease are the same all
+/// the time.
+#[test]
+fn sending_allocates_nothing() {
+  let pool = pool(4);
+  let (class, _) = pool.classes().next().unwrap();
+  let config = RingConfig::new(8, 4).with_rx(2);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let mut vec = vec![7; 1_000_000];
+  let mut lease = pool.checkout_slot(class).unwrap();
+  lease.extend_from_slice(&[7; 3000]).unwrap();
+  let mut some = vec![0; 100_000];
+
+  let before = COUNT.get();
+  for round in 0..20 {
+    let (near, far) = stream();
+    let socket = ring.adopt(near).unwrap();
+    ring.send(socket, vec, 1).unwrap();
+    let refused = ring.send(socket, lease, 2).unwrap_err();
+    let TxBuf::Lease(back) = refused.into_inner() else {
+      panic!("not the lease");
+    };
+    let mut got = 0;
+    let bytes = loop {
+      ring.turn(Wait::now()).unwrap();
+      if let Some(Event::Sent { sent, bytes, .. }) = ring.next_event() {
+        assert_eq!(sent, 1_000_000);
+        break bytes;
+      }
+      if let Ok(count) = read(&far, &mut some[..]) {
+        got += count;
+      }
+    };
+    let Some(TxBuf::Vec(back_again)) = bytes else {
+      panic!("not the vector");
+    };
+    vec = back_again;
+    while let Ok(count) = read(&far, &mut some[..]) {
+      got += count;
+    }
+    assert_eq!(got, 1_000_000);
+
+    let send = ring.send(socket, back, 3).unwrap();
+    assert!(ring.cancel(send));
+    let Event::Sent {
+      failed: Some(_),
+      bytes: Some(TxBuf::Lease(back)),
+      ..
+    } = next(&mut ring)
+    else {
+      panic!("not the lease");
+    };
+    lease = back;
+    ring.recv(socket, class, 4).unwrap();
+    assert_eq!(write(&far, b"back"), Ok(4));
+    let Event::Received { buf, .. } = next(&mut ring) else {
+      panic!("not bytes");
+    };
+    ring.send(socket, buf, 5).unwrap();
+    assert!(matches!(next(&mut ring), Event::Sent { bytes: None, .. }));
+    ring.shutdown(socket, Shutdown::Write).unwrap();
+    ring.close(socket, round).unwrap();
+    assert!(matches!(
+      next(&mut ring),
+      Event::RecvEnded {
+        why: RecvEnd::Cancelled,
+        ..
+      }
+    ));
+    assert!(matches!(next(&mut ring), Event::Closed { .. }));
   }
   ring.finish(Duration::from_secs(1)).unwrap();
   assert_eq!(COUNT.get(), before);
