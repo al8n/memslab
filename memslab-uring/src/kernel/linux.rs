@@ -12,7 +12,10 @@ use core::{
   ptr::NonNull,
   time::Duration,
 };
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::{
+  net::Shutdown,
+  os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+};
 
 use rustix::{
   event::{EventfdFlags, eventfd},
@@ -23,7 +26,7 @@ use rustix::{
     io_uring_setup,
   },
   mm::{MapFlags, ProtFlags, mmap, munmap},
-  param,
+  net, param,
   process::{Resource, getrlimit},
   thread::{CpuSet, sched_getaffinity},
 };
@@ -205,6 +208,16 @@ impl Kernel for Linux {
       )
     };
     answer == 0 && protocol == libc::IPPROTO_TCP
+  }
+
+  #[inline]
+  fn shutdown(&self, fd: &OwnedFd, how: Shutdown) -> Result<(), Errno> {
+    let how = match how {
+      Shutdown::Read => net::Shutdown::Read,
+      Shutdown::Write => net::Shutdown::Write,
+      Shutdown::Both => net::Shutdown::Both,
+    };
+    net::shutdown(fd, how)
   }
 
   #[inline]

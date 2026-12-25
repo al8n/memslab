@@ -7,6 +7,7 @@ use core::{
   time::Duration,
 };
 use std::{
+  net::Shutdown,
   os::fd::{AsFd, BorrowedFd, OwnedFd},
   sync::Arc,
 };
@@ -17,9 +18,10 @@ use rustix::io::write;
 use crate::{
   config::RingConfig,
   driver::{Driver, Happened},
-  error::{OsError, Refused, SetupError, SubmitError, TurnError, UnknownSocket},
+  error::{OsError, Refused, SetupError, ShutdownError, SubmitError, TurnError, UnknownSocket},
   kernel::linux::Linux,
   ops::Key,
+  sends::TxBuf,
 };
 
 /// A socket of one ring: a name for its place in the ring's table.
@@ -111,10 +113,11 @@ impl Wait {
 /// Received bytes, in a slot of the receive pool.
 ///
 /// Whoever has it can read the bytes, change them in place, and keep them for as
-/// long as they like. Afterwards the slot goes one of three ways:
+/// long as they like. Afterwards the slot goes one of these ways:
 ///
 /// - [`Ring::recycle`] gives it back to the kernel. That is the fast way, on
 ///   which the pool has no part.
+/// - [`Ring::send`] sends the bytes on, and then recycles the slot.
 /// - Dropped, it goes back to the pool. The ring's next turn lends the kernel a
 ///   free slot instead.
 /// - [`into_lease`](Self::into_lease) makes it a lease like any other.
@@ -129,6 +132,11 @@ pub struct RxBuf {
 }
 
 impl RxBuf {
+  #[inline]
+  pub(crate) const fn new(lease: SlabLease, ring: u32) -> Self {
+    Self { lease, ring }
+  }
+
   /// The bytes. There is at least one.
   #[inline]
   pub fn data(&self) -> &[u8] {
@@ -153,9 +161,11 @@ impl RxBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecvEnd {
-  /// The peer has closed its side, and everything that it sent was received.
+  /// Nothing more comes: the peer has closed its side, or [`Ring::shutdown`] has
+  /// ended this one. Everything that came before that was received.
   Eof,
-  /// The receive was cancelled, or its socket was closed.
+  /// The receive was cancelled, its socket was closed, or its direction was ended
+  /// with [`Ring::shutdown`].
   Cancelled,
   /// The connection has failed, or the socket cannot receive.
   Failed(OsError),
@@ -191,6 +201,27 @@ pub enum Event {
     token: u64,
     /// Why it is over.
     why: RecvEnd,
+  },
+  /// A [`connect`](Ring::connect) is over.
+  Connected {
+    /// The number given to the connect.
+    token: u64,
+    /// Whether the connection is there, or why not.
+    result: Result<(), OsError>,
+  },
+  /// A [`send`](Ring::send) is over.
+  Sent {
+    /// The number given to the send.
+    token: u64,
+    /// How many bytes the kernel has taken. That is all of them, unless the send
+    /// has failed.
+    sent: usize,
+    /// Why the send has not sent all of its bytes. For one that was cancelled that
+    /// is `ECANCELED`.
+    failed: Option<OsError>,
+    /// The memory, or nothing if it was a received buffer, which was recycled.
+    /// That is so also if the send has failed: what was not sent is gone.
+    bytes: Option<TxBuf>,
   },
   /// A socket is closed. Every operation on it had its last event before.
   Closed {
@@ -331,6 +362,9 @@ impl Ring {
   /// Gives a socket a place in the ring. From now on the ring owns its
   /// descriptor.
   ///
+  /// The ring is for stream sockets: on a datagram or seqpacket socket an empty
+  /// message would count as the end of what [`recv`](Self::recv) receives.
+  ///
   /// # Errors
   ///
   /// [`SubmitError::Full`] if every place is taken. The refusal gives the
@@ -386,6 +420,9 @@ impl Ring {
   /// cancelled. Then [`Event::RecvEnded`] says why. If the kernel runs out of
   /// buffers, the receive waits for one, behind the ones that wait already.
   ///
+  /// It is for a stream socket: on a datagram or seqpacket socket an empty message
+  /// would count as the end.
+  ///
   /// **A connection can also end without a word,** and then the receive goes on.
   /// The peer or the network can vanish. And a kernel newer than Linux 6.1 can
   /// keep silent about a reset that it finds together with the last bytes. So a
@@ -425,6 +462,91 @@ impl Ring {
     if buf.ring == self.number {
       self.driver.recycle(buf.lease);
     }
+  }
+
+  /// Connects `socket` to a peer. [`Event::Connected`] says when the connection is
+  /// there.
+  ///
+  /// The socket is one that the caller has made and [adopted](Self::adopt), and
+  /// that is not connected yet. If the connect fails or is cancelled, close the
+  /// socket and take a new one. What the old one is still good for, nobody says.
+  ///
+  /// # Errors
+  ///
+  /// [`SubmitError::UnknownSocket`] if `socket` names no open socket of this ring,
+  /// and [`SubmitError::Full`] if no operation is free.
+  #[inline]
+  pub fn connect(
+    &mut self,
+    socket: Socket,
+    to: SocketAddr,
+    token: u64,
+  ) -> Result<OpId, SubmitError> {
+    if socket.ring != self.number {
+      return Err(SubmitError::UnknownSocket);
+    }
+    let key = self.driver.connect(socket.key, to, token)?;
+    Ok(OpId {
+      ring: self.number,
+      key,
+    })
+  }
+
+  /// Sends all of `bytes` on `socket`. [`Event::Sent`] says when the kernel has
+  /// taken them, and gives their memory back.
+  ///
+  /// If the socket takes only some of them, the ring sends the rest by itself. That
+  /// a peer has received them is another matter, which only the peer can say.
+  ///
+  /// A socket has one send at a time, because the kernel could mix two of them. So
+  /// a program gathers what comes meanwhile, and sends it together.
+  ///
+  /// # Errors
+  ///
+  /// The refusal gives the bytes back. It is [`SubmitError::SendInFlight`] if the
+  /// socket sends already, [`SubmitError::UnknownSocket`] if `socket` names no open
+  /// socket of this ring, and [`SubmitError::Full`] if no operation is free.
+  #[inline]
+  pub fn send(
+    &mut self,
+    socket: Socket,
+    bytes: impl Into<TxBuf>,
+    token: u64,
+  ) -> Result<OpId, Refused<TxBuf>> {
+    let bytes = bytes.into();
+    if socket.ring != self.number {
+      return Err(Refused::new(SubmitError::UnknownSocket, bytes));
+    }
+    match self.driver.send(socket.key, bytes, token) {
+      Ok(key) => Ok(OpId {
+        ring: self.number,
+        key,
+      }),
+      Err((error, bytes)) => Err(Refused::new(error, bytes)),
+    }
+  }
+
+  /// Ends one direction of a connection, or both, with one system call.
+  ///
+  /// **It takes effect at once,** before a send that the ring still has. That send
+  /// fails with what is left of it. To end a connection behind the last bytes, wait
+  /// for their [`Event::Sent`].
+  ///
+  /// [`Shutdown::Read`] and [`Shutdown::Both`] cancel the receive on the socket, as
+  /// [`cancel`](Self::cancel) does. Another one hands over what has come, and finds
+  /// the end behind it.
+  ///
+  /// # Errors
+  ///
+  /// [`ShutdownError::UnknownSocket`] if the handle names no open socket of this
+  /// ring, and [`ShutdownError::Refused`] with the answer of the system, such as
+  /// that there is no connection.
+  #[inline]
+  pub fn shutdown(&mut self, socket: Socket, how: Shutdown) -> Result<(), ShutdownError> {
+    if socket.ring != self.number {
+      return Err(ShutdownError::UnknownSocket);
+    }
+    self.driver.shutdown(socket.key, how)
   }
 
   /// Closes a socket. The handle is dead at once.
@@ -495,9 +617,30 @@ impl Ring {
       },
       Happened::Received { token, lease } => Event::Received {
         token,
-        buf: RxBuf { lease, ring },
+        buf: RxBuf::new(lease, ring),
       },
       Happened::RecvEnded { token, why } => Event::RecvEnded { token, why },
+      Happened::Connected { token, result } => Event::Connected {
+        token,
+        result: result.map_err(OsError::new),
+      },
+      Happened::Sent {
+        token,
+        sent,
+        failed,
+        bytes,
+      } => Event::Sent {
+        token,
+        sent,
+        failed: failed.map(OsError::new),
+        bytes: match bytes {
+          TxBuf::Received(buf) => {
+            self.recycle(buf);
+            None
+          }
+          bytes => Some(bytes),
+        },
+      },
       Happened::Closed { token } => Event::Closed { token },
       Happened::Woken => Event::Woken,
       #[cfg(any(test, memslab_uring_sim))]

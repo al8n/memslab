@@ -105,6 +105,10 @@ pub enum Need {
   Receive,
   /// The operation that accepts a connection.
   Accept,
+  /// The operation that sends.
+  Send,
+  /// The operation that connects.
+  Connect,
 }
 
 impl fmt::Display for Need {
@@ -117,6 +121,8 @@ impl fmt::Display for Need {
       Self::Cancel => "the cancel operation",
       Self::Receive => "the receive operation",
       Self::Accept => "the accept operation",
+      Self::Send => "the send operation",
+      Self::Connect => "the connect operation",
     })
   }
 }
@@ -327,6 +333,9 @@ pub enum SubmitError {
   /// in either order.
   #[error("the socket receives already")]
   RecvInFlight,
+  /// The socket sends already. The kernel could mix the bytes of two sends.
+  #[error("the socket sends already")]
+  SendInFlight,
 }
 
 /// A refusal that gives back what the ring did not take.
@@ -362,6 +371,18 @@ impl<T> Refused<T> {
 #[error("not an open socket of this ring")]
 pub struct UnknownSocket;
 
+/// Why a socket was not shut down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShutdownError {
+  /// The handle names no open socket of this ring.
+  #[error("not an open socket of this ring")]
+  UnknownSocket,
+  /// The system refused.
+  #[error("the system refused to shut the socket down: {0}")]
+  Refused(OsError),
+}
+
 /// Why a turn failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -369,7 +390,8 @@ pub enum TurnError {
   /// Nobody knows any more what the kernel still uses. Either it had no memory
   /// left, and has lost a completion. Or an earlier call to the ring has panicked.
   /// Or a completion says what no kernel should say: that a receive buffer was
-  /// filled which the kernel cannot have had, or with more than it holds.
+  /// filled which the kernel cannot have had, or with more than it holds, or that
+  /// more bytes were sent than there were.
   ///
   /// The ring does nothing more, and every later turn says the same. If it was a lost
   /// completion, [`next_event`](crate::Ring::next_event) still reads the others.

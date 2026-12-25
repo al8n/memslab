@@ -1,12 +1,13 @@
-//! Where the kernel writes the address of a peer whose connection it accepts.
+//! Where the kernel writes the address of a peer whose connection it accepts, and
+//! reads that of one to connect to.
 //!
 //! Each operation has a field of its own, at the index of its slot.
 //!
 //! # The capsule
 //!
-//! The kernel writes to a field from the moment its entry is submitted until
-//! the entry's completion. So nobody makes a reference to a field, nor a unique
-//! one to the table.
+//! The kernel uses a field from the moment its entry is submitted until the
+//! entry's completion. So nobody makes a reference to a field, nor a unique one to
+//! the table.
 
 use core::{
   cell::UnsafeCell,
@@ -18,10 +19,13 @@ use crate::{
   table::{Held, reserve},
 };
 
-/// The length of the longest address that is read, which is one of IPv6.
+/// The length of the longest address that has a place here, which is one of IPv6.
 const LONGEST: u32 = 28;
 
-/// The families of the addresses that are read, as the kernel numbers them.
+/// The length of an address of IPv4: 8 bytes, and 8 zeros behind them.
+const IPV4_LEN: u32 = 16;
+
+/// The families of the addresses, as the kernel numbers them.
 const IPV4: u16 = 2;
 const IPV6: u16 = 10;
 
@@ -82,6 +86,38 @@ impl Addresses {
     Some((field.cast(), len))
   }
 
+  /// Writes `to` to the field at `index`, for an entry that is to read it.
+  ///
+  /// # Safety
+  ///
+  /// The kernel has no entry that names the field.
+  #[inline]
+  pub(crate) unsafe fn write(&self, index: u32, to: SocketAddr) {
+    let Some(field) = self.0.get(index as usize) else {
+      return;
+    };
+    // SAFETY: the field is there, and nobody else touches it: the kernel does not,
+    // by the caller's word.
+    unsafe { field.get().write(sockaddr(to)) };
+  }
+
+  /// Where the address lies that was written to the field at `index`, and how long
+  /// it is.
+  ///
+  /// # Safety
+  ///
+  /// The kernel has no entry that names the field.
+  #[inline]
+  pub(crate) unsafe fn written(&self, index: u32) -> Option<(*const u8, u32)> {
+    let field = self.0.get(index as usize)?.get();
+    // SAFETY: the length lies inside the field.
+    let len = unsafe { &raw const (*field).len };
+    // SAFETY: the field is there, whole from the start, and nobody writes to it: the
+    // kernel does not, by the caller's word.
+    let len = unsafe { len.read() };
+    Some((field.cast_const().cast(), len))
+  }
+
   /// The address that the kernel has written to the field at `index`, if it is
   /// one of IPv4 or IPv6.
   ///
@@ -98,6 +134,38 @@ impl Addresses {
     // room for.
     parse(address.get(..len.min(LONGEST) as usize)?)
   }
+}
+
+/// `to`, as a `sockaddr` of its family.
+#[inline]
+fn sockaddr(to: SocketAddr) -> Field {
+  let mut field = Field {
+    address: [0; LONGEST as usize],
+    len: 0,
+  };
+  let port = to.port().to_be_bytes();
+  let mut write = |parts: [&[u8]; 5]| {
+    for (place, byte) in field.address.iter_mut().zip(parts.into_iter().flatten()) {
+      *place = *byte;
+    }
+  };
+  match to {
+    SocketAddr::V4(to) => {
+      write([&IPV4.to_ne_bytes(), &port, &to.ip().octets(), &[], &[]]);
+      field.len = IPV4_LEN;
+    }
+    SocketAddr::V6(to) => {
+      write([
+        &IPV6.to_ne_bytes(),
+        &port,
+        &to.flowinfo().to_ne_bytes(),
+        &to.ip().octets(),
+        &to.scope_id().to_ne_bytes(),
+      ]);
+      field.len = LONGEST;
+    }
+  }
+  field
 }
 
 /// The address in `bytes`, which are a `sockaddr` of one family or another.

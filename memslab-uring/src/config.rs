@@ -14,6 +14,7 @@ use crate::{
   instance::Sizes,
   ops::{Key, Op},
   queue::Completion,
+  sends::Sends,
   sockets::Place,
 };
 
@@ -240,7 +241,10 @@ impl ResolvedRing {
   #[inline]
   pub fn footprint(&self) -> usize {
     let bytes = |count: u32, size: usize| (count as usize).saturating_mul(size);
-    bytes(self.ops, size_of::<Op>().saturating_add(Addresses::FIELD))
+    let op = size_of::<Op>()
+      .saturating_add(Addresses::FIELD)
+      .saturating_add(Sends::PLACE);
+    bytes(self.ops, op)
       .saturating_add(bytes(self.sockets, size_of::<Place<OwnedFd>>()))
       .saturating_add(bytes(self.rx, Groups::PLACE).saturating_mul(self.classes))
       .saturating_add(bytes(self.sizes.submissions, size_of::<io_uring_sqe>()))

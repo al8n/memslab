@@ -25,10 +25,12 @@ mod error;
 mod list;
 mod ops;
 mod ring;
+mod sends;
 mod sockets;
 mod table;
 
-// A capsule: the fields that the kernel writes the addresses of peers to.
+// A capsule: the fields in which the kernel finds and leaves the addresses of
+// peers.
 #[allow(unsafe_code)]
 mod addresses;
 
@@ -62,10 +64,11 @@ mod conformance;
 
 pub use config::{ResolvedRing, RingConfig};
 pub use error::{
-  DescriptorLimit, Need, OsError, OutOfMemory, Refused, RingConfigError, SetupError, Step,
-  SubmitError, SystemRefused, TooManyCompletions, TurnError, UnknownSocket,
+  DescriptorLimit, Need, OsError, OutOfMemory, Refused, RingConfigError, SetupError, ShutdownError,
+  Step, SubmitError, SystemRefused, TooManyCompletions, TurnError, UnknownSocket,
 };
 pub use ring::{Event, OpId, RecvEnd, Ring, RingStats, RxBuf, Socket, Unfinished, Wait, Waker};
+pub use sends::TxBuf;
 
 /// Runs a ring over the simulated kernel through what `bytes` say. For the fuzz
 /// target.

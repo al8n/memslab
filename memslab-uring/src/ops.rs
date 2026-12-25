@@ -101,6 +101,10 @@ pub(crate) enum Work {
   /// Accepts one connection from its socket, a listener. The new socket has its
   /// `place` in the socket table already.
   Accept { place: u32 },
+  /// Connects its socket.
+  Connect,
+  /// Sends on its socket, with one entry after another until all is sent.
+  Send,
   /// Nothing.
   #[cfg(any(test, memslab_uring_sim))]
   Nop,
@@ -155,8 +159,8 @@ pub(crate) struct Op {
   socket: u32,
   /// The caller's own number.
   token: u64,
-  /// How often in a row its entry has ended for no good reason, and without a
-  /// byte.
+  /// How often in a row its entry has ended for no good reason, and has not moved
+  /// a byte.
   failures: u8,
   /// The memory that its entry names.
   #[cfg(any(test, memslab_uring_sim))]
@@ -412,8 +416,8 @@ impl OpTable {
     self.ended.push(&mut self.slots, index, queue);
   }
 
-  /// Counts an end of the receive at `index` for no good reason. Returns how
-  /// many there were in a row.
+  /// Counts an end of the entry at `index` for no good reason. Returns how many
+  /// there were in a row.
   #[inline]
   pub(crate) fn failed(&mut self, index: u32) -> u8 {
     self.slots.get_mut(index as usize).map_or(u8::MAX, |op| {
@@ -422,9 +426,9 @@ impl OpTable {
     })
   }
 
-  /// The receive at `index` has brought bytes.
+  /// The operation at `index` has received or sent bytes.
   #[inline]
-  pub(crate) fn has_received(&mut self, index: u32) {
+  pub(crate) fn has_moved(&mut self, index: u32) {
     if let Some(op) = self.slots.get_mut(index as usize) {
       op.failures = 0;
     }
@@ -530,6 +534,22 @@ impl OpTable {
         .at(index)
         .map(|op| op.siblings.after())
         .filter(|&after| after != NONE);
+    }
+  }
+
+  /// Marks the receive in the list `of_socket`. A socket has one at the most.
+  #[inline]
+  pub(crate) fn mark_receive_of(&mut self, of_socket: List) {
+    let mut next = of_socket.first();
+    while let Some(index) = next {
+      let Some(op) = self.at(index) else {
+        return;
+      };
+      if let Work::Recv { .. } = op.work {
+        self.mark(index);
+        return;
+      }
+      next = Some(op.siblings.after()).filter(|&after| after != NONE);
     }
   }
 

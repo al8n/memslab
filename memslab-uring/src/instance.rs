@@ -49,11 +49,13 @@ const FEATURES: [(IoringFeatureFlags, Need); 3] = [
 ];
 
 /// The operations that the ring relies on, each with its name in an error.
-const OPERATIONS: [(IoringOp, Need); 4] = [
+const OPERATIONS: [(IoringOp, Need); 6] = [
   (IoringOp::PollAdd, Need::Poll),
   (IoringOp::AsyncCancel, Need::Cancel),
   (IoringOp::Recv, Need::Receive),
   (IoringOp::Accept, Need::Accept),
+  (IoringOp::Send, Need::Send),
+  (IoringOp::Connect, Need::Connect),
 ];
 
 /// How many entries the queues have. The kernel rounds each one up to a power of

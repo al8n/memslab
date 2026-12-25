@@ -17,12 +17,12 @@
 //!    one entry in the kernel, so there is at most one last completion for each
 //!    slot, and every other completion carries a buffer that is lent again only
 //!    after it was read.
-//! 5. **The ring never guesses.** If the kernel has lost a completion, or names a
-//!    buffer that it cannot have had, or if a panic has left a method half done,
-//!    nobody knows what the kernel still uses. The ring then submits and lends
-//!    nothing more, and its drop frees nothing that the kernel may touch. After a
-//!    loss the completions that are left are sound, and are read. In the other two
-//!    cases nobody knows what one means, so none is read any more.
+//! 5. **The ring never guesses.** If the kernel has lost a completion, or says what
+//!    cannot be, or if a panic has left a method half done, nobody knows what the
+//!    kernel still uses. The ring then submits and lends nothing more, and its drop
+//!    frees nothing that the kernel may touch. After a loss the completions that are
+//!    left are sound, and are read. In the other two cases nobody knows what one
+//!    means, so none is read any more.
 //!
 //! # Receiving
 //!
@@ -40,7 +40,9 @@
 //! at once. From Linux 6.17 on a Unix socket says that it is empty, also when its
 //! peer has closed it behind the last bytes. An entry that goes on believes that,
 //! waits for more, and is never told of the end. A new entry finds the end. TCP
-//! says in the same place that there is more.
+//! says in the same place that there is more, if the end is its peer's. If the ring
+//! has set it, with a [`shutdown`](Driver::shutdown), TCP says that it is empty too.
+//! So from then on its entries receive once as well.
 //!
 //! **A turn does not wait beside a free buffer.** A turn lets as many receives go
 //! on as the kernel can have buffers, because one of them alone can use up all.
@@ -52,14 +54,22 @@
 //! may have used it up. If it counted, a turn could let a receive go on that ends
 //! at once for want of a buffer, and come back at once, again and again.
 //!
+//! # Sending
+//!
+//! A socket can take fewer bytes than an entry offers. The ring then writes
+//! another entry for the rest, until all is sent. It does so too if the kernel ends
+//! an entry for a reason of its own, but not more than eight times in a row
+//! without a byte.
+//!
 //! # The capsule
 //!
 //! Its `unsafe` operations are the calls that hand entries and buffers to the
-//! kernel, and those that believe a completion: that a buffer was written, that
-//! a field was, and that a number is a new descriptor.
+//! kernel, those that use an operation's field while no entry names it, and those
+//! that believe a completion: that a buffer was written, that a field was, and that
+//! a number is a new descriptor.
 
 use core::{mem, net::SocketAddr, time::Duration};
-use std::{os::fd::RawFd, sync::Arc};
+use std::{net::Shutdown, os::fd::RawFd, sync::Arc};
 
 use memslab::{LocalSlabPool, SlabLease};
 use rustix::{
@@ -72,13 +82,17 @@ use crate::{
   addresses::Addresses,
   config::ResolvedRing,
   entry,
-  error::{DescriptorLimit, OsError, SetupError, Step, SubmitError, SystemRefused, TurnError},
+  error::{
+    DescriptorLimit, OsError, SetupError, ShutdownError, Step, SubmitError, SystemRefused,
+    TurnError,
+  },
   groups::Groups,
   instance::Instance,
   kernel::Kernel,
   ops::{Key, Op, OpTable, Over, Work},
   queue::Completion,
   ring::{RecvEnd, Wait},
+  sends::{Progress, Sends, TxBuf},
   sockets::SocketTable,
 };
 
@@ -97,8 +111,8 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// once more.
 const SLICE: u64 = 10_000_000;
 
-/// How often in a row the kernel may end a receive for reasons of its own,
-/// without a byte between them, before the receive counts as failed.
+/// How often in a row the kernel may end a receive or a send for reasons of its
+/// own, without a byte between them, before that counts as failed.
 const FAILURES: u8 = 8;
 
 /// What the kernel answers when it has no memory for a request.
@@ -117,6 +131,19 @@ pub(crate) enum Happened {
   Received { token: u64, lease: SlabLease },
   /// A receive is over. This is its last event.
   RecvEnded { token: u64, why: RecvEnd },
+  /// A connect is over.
+  Connected {
+    token: u64,
+    result: Result<(), Errno>,
+  },
+  /// A send is over. So many of its bytes were sent, and that is all, unless it has
+  /// failed.
+  Sent {
+    token: u64,
+    sent: usize,
+    failed: Option<Errno>,
+    bytes: TxBuf,
+  },
   /// A socket is closed. All of its operations had their last events before.
   Closed { token: u64 },
   /// Somebody has woken the ring.
@@ -215,6 +242,7 @@ pub(crate) struct Driver<K: Kernel> {
   sockets: SocketTable<K::Fd>,
   ops: OpTable,
   addresses: Addresses,
+  sends: Sends,
   groups: Groups,
   cancels: Cancels,
   bell: Bell<K::Fd>,
@@ -251,6 +279,7 @@ impl<K: Kernel> Driver<K> {
     }
     let ops = OpTable::new(sizes.ops()).map_err(SetupError::Memory)?;
     let addresses = Addresses::new(sizes.ops()).map_err(SetupError::Memory)?;
+    let sends = Sends::new(sizes.ops()).map_err(SetupError::Memory)?;
     let sockets = SocketTable::new(sizes.sockets()).map_err(SetupError::Memory)?;
     let page = kernel.page_size();
     let groups = Groups::new(pool, sizes.rx(), page).map_err(SetupError::Memory)?;
@@ -274,6 +303,7 @@ impl<K: Kernel> Driver<K> {
       },
       ops,
       addresses,
+      sends,
       groups,
       kernel,
       pool: pool.clone(),
@@ -293,6 +323,7 @@ impl<K: Kernel> Driver<K> {
   fn hold(&mut self, held: bool) {
     self.ops.hold(held);
     self.addresses.hold(held);
+    self.sends.hold(held);
     self.groups.hold(held);
   }
 
@@ -401,6 +432,75 @@ impl<K: Kernel> Driver<K> {
         ring.sockets.give_up(place);
       }
       op.ok_or(SubmitError::Full)
+    })
+  }
+
+  /// Connects `socket` to a peer.
+  #[inline]
+  pub(crate) fn connect(
+    &mut self,
+    socket: Key,
+    to: SocketAddr,
+    token: u64,
+  ) -> Result<Key, SubmitError> {
+    self.work(|ring| {
+      let of_socket = ring.sockets.ops_of(socket);
+      let of_socket = of_socket.ok_or(SubmitError::UnknownSocket)?;
+      let op = ring
+        .ops
+        .start(Work::Connect, socket.index(), Some(of_socket), token)
+        .ok_or(SubmitError::Full)?;
+      // SAFETY: only entries of this slot name the field. The slot was free, so it
+      // has none in the kernel.
+      unsafe { ring.addresses.write(op.index(), to) };
+      Ok(op)
+    })
+  }
+
+  /// Sends all of `bytes` on `socket`. A refusal gives them back.
+  #[inline]
+  pub(crate) fn send(
+    &mut self,
+    socket: Key,
+    bytes: TxBuf,
+    token: u64,
+  ) -> Result<Key, (SubmitError, TxBuf)> {
+    self.work(|ring| {
+      if ring.sockets.sends(socket) == Some(true) {
+        return Err((SubmitError::SendInFlight, bytes));
+      }
+      let Some(of_socket) = ring.sockets.ops_of(socket) else {
+        return Err((SubmitError::UnknownSocket, bytes));
+      };
+      let op = ring
+        .ops
+        .start(Work::Send, socket.index(), Some(of_socket), token);
+      let Some(op) = op else {
+        return Err((SubmitError::Full, bytes));
+      };
+      ring.sockets.set_sends(socket.index(), true);
+      ring.sends.keep(op.index(), bytes);
+      Ok(op)
+    })
+  }
+
+  /// Ends one direction of a socket's connection, or both, at once. The socket's
+  /// receive is cancelled with the direction in which it receives. Its entry might
+  /// never be told of an end that this side has set. The entry of another one is.
+  #[inline]
+  pub(crate) fn shutdown(&mut self, socket: Key, how: Shutdown) -> Result<(), ShutdownError> {
+    self.work(|ring| {
+      let fd = ring.sockets.descriptor(socket);
+      let fd = fd.ok_or(ShutdownError::UnknownSocket)?;
+      let answer = ring.kernel.shutdown(fd, how);
+      answer.map_err(|errno| ShutdownError::Refused(OsError::new(errno)))?;
+      if how != Shutdown::Write
+        && let Some(ops) = ring.sockets.ops_of(socket)
+      {
+        ring.ops.mark_receive_of(*ops);
+        ring.sockets.shut(socket.index());
+      }
+      Ok(())
     })
   }
 
@@ -599,7 +699,7 @@ impl<K: Kernel> Driver<K> {
     match op.work() {
       Work::Recv { group } => {
         // CANARY: every entry goes on.
-        let goes_on = self.sockets.is_tcp(op.socket()) || cfg!(memslab_uring_canary_end);
+        let goes_on = self.sockets.goes_on(op.socket()) || cfg!(memslab_uring_canary_end);
         Some(entry::receive(fd?, u16::from(group), goes_on, number))
       }
       Work::Accept { .. } => {
@@ -607,6 +707,15 @@ impl<K: Kernel> Driver<K> {
         // in the kernel.
         let (address, len) = unsafe { self.addresses.ready(index) }?;
         Some(entry::accept(fd?, address, len, number))
+      }
+      Work::Connect => {
+        // SAFETY: as above.
+        let (address, len) = unsafe { self.addresses.written(index) }?;
+        Some(entry::connect(fd?, address, len, number))
+      }
+      Work::Send => {
+        let (from, len) = self.sends.rest(index)?;
+        Some(entry::send(fd?, from, len, number))
       }
       #[cfg(any(test, memslab_uring_sim))]
       _ => self.entry_of_trial(index, fd, number),
@@ -634,11 +743,11 @@ impl<K: Kernel> Driver<K> {
   fn call(&mut self, at_least: u32, within: Option<Duration>) -> Result<(), TurnError> {
     loop {
       let offered = self.instance.submissions().waiting();
-      // SAFETY: an entry names a descriptor, a group of buffers, or a field of
-      // its operation's slot. The ring's tables keep the memory until the entry's
-      // last completion was read (rule 1), the ring has no reference to it (rule
-      // 2), and the tables leak it rather than free it if that completion does
-      // not come (rule 5).
+      // SAFETY: an entry names a descriptor, a group of buffers, or the field or
+      // the bytes of its operation's slot. The ring's tables keep the memory until
+      // the entry's last completion was read (rule 1), the ring has no reference to
+      // it (rule 2), and the tables leak it rather than free it if that completion
+      // does not come (rule 5).
       let answer = unsafe {
         self
           .instance
@@ -761,6 +870,8 @@ impl<K: Kernel> Driver<K> {
       // Every other entry has a single completion.
       _ if !completion.is_last() => None,
       Work::Accept { place } => self.end_accept(index, place, completion.outcome()),
+      Work::Connect => self.end_connect(index, completion.outcome()),
+      Work::Send => self.digest_send(index, marked, completion.outcome()),
       #[cfg(any(test, memslab_uring_sim))]
       _ => self.digest_trial(index, marked, completion.outcome()),
     }
@@ -800,7 +911,7 @@ impl<K: Kernel> Driver<K> {
     // with nothing in it. That one goes back to the pool.
     let lease = lease.filter(|lease| !lease.is_empty());
     if lease.is_some() {
-      self.ops.has_received(index);
+      self.ops.has_moved(index);
     }
     if completion.is_last() {
       match (&lease, marked) {
@@ -862,6 +973,44 @@ impl<K: Kernel> Driver<K> {
     }
   }
 
+  /// Finds out what the completion of the send at `index` means. The send goes on
+  /// with the rest of its bytes, or is over.
+  #[inline]
+  fn digest_send(
+    &mut self,
+    index: u32,
+    marked: bool,
+    outcome: Result<u32, Errno>,
+  ) -> Option<Happened> {
+    let failed = match outcome {
+      Ok(count) => match self.sends.took(index, count) {
+        Progress::Done => None,
+        Progress::More if count > 0 && !marked => {
+          self.ops.has_moved(index);
+          self.ops.go_on(index);
+          return None;
+        }
+        Progress::More if count > 0 => Some(Errno::CANCELED),
+        // It has taken no byte, though there were some, and names no error.
+        Progress::More => Some(Errno::IO),
+        Progress::Impossible => return self.contradiction(),
+      },
+      // The kernel's own reasons, which say nothing about the connection.
+      Err(errno @ (Errno::CANCELED | Errno::INTR | Errno::AGAIN | Errno::NOMEM)) => {
+        if marked {
+          Some(Errno::CANCELED)
+        } else if self.ops.failed(index) < FAILURES {
+          self.ops.go_on(index);
+          return None;
+        } else {
+          Some(errno)
+        }
+      }
+      Err(errno) => Some(errno),
+    };
+    self.end_send(index, failed)
+  }
+
   /// Somebody has woken the ring.
   #[inline]
   fn digest_bell(&mut self, result: Result<u32, Errno>) -> Option<Happened> {
@@ -882,6 +1031,8 @@ impl<K: Kernel> Driver<K> {
     match self.ops.at(index)?.work() {
       Work::Recv { .. } => self.end_recv(index, RecvEnd::Cancelled),
       Work::Accept { place } => self.end_accept(index, place, Err(Errno::CANCELED)),
+      Work::Connect => self.end_connect(index, Err(Errno::CANCELED)),
+      Work::Send => self.end_send(index, Some(Errno::CANCELED)),
       #[cfg(any(test, memslab_uring_sim))]
       _ => self.end_trial(index, Err(Errno::CANCELED)),
     }
@@ -925,6 +1076,30 @@ impl<K: Kernel> Driver<K> {
     }
     let token = self.release(index)?.token;
     Some(Happened::Accepted { token, result })
+  }
+
+  /// The only event of a connect.
+  #[inline]
+  fn end_connect(&mut self, index: u32, outcome: Result<u32, Errno>) -> Option<Happened> {
+    let token = self.release(index)?.token;
+    Some(Happened::Connected {
+      token,
+      result: outcome.map(|_| ()),
+    })
+  }
+
+  /// The only event of a send.
+  #[inline]
+  fn end_send(&mut self, index: u32, failed: Option<Errno>) -> Option<Happened> {
+    let (bytes, sent) = self.sends.take(index)?;
+    self.sockets.set_sends(self.ops.at(index)?.socket(), false);
+    let token = self.release(index)?.token;
+    Some(Happened::Sent {
+      token,
+      sent,
+      failed,
+      bytes,
+    })
   }
 
   /// Frees the slot of an operation that is over, and goes on with the close of
