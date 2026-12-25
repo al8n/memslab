@@ -94,7 +94,8 @@ fn the_getters_give_back_what_was_set() {
 fn the_footprint_is_that_of_the_tables_and_the_queues() {
   let ring = resolved(RingConfig::new(1000, 500).with_rx(64), 2);
   assert_eq!(ring.rx(), 64);
-  let tables = 1000 * (size_of::<Op>() + 32) + 500 * size_of::<Place<OwnedFd>>();
+  let op = size_of::<Op>() + 32 + Sends::PLACE;
+  let tables = 1000 * op + 500 * size_of::<Place<OwnedFd>>();
   let queues = 64 * ring.submissions() as usize + 16 * ring.completions() as usize;
   let buffers = 2 * 64 * Groups::PLACE;
   assert_eq!(ring.footprint(), tables + queues + buffers);

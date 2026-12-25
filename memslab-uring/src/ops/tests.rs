@@ -280,7 +280,7 @@ fn failures_count_until_a_byte_comes() {
   let mut table = table(1);
   receive(&mut table, 0);
   assert_eq!([table.failed(0), table.failed(0)], [1, 2]);
-  table.has_received(0);
+  table.has_moved(0);
   assert_eq!(table.failed(0), 1);
   table.end(0, None).unwrap();
   receive(&mut table, 0);

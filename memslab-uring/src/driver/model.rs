@@ -4,8 +4,8 @@
 //! The property test and the fuzz target both run it. After each step it holds
 //! the ring's own accounts against the kernel's. Before the end, everything that
 //! was sent to a receive has to arrive, and the end of what the peer has closed,
-//! in waits without a time limit: the simulated kernel panics in one that nothing
-//! would end.
+//! and every send has to end once the peers read, in waits without a time limit:
+//! the simulated kernel panics in one that nothing would end.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -16,6 +16,7 @@ use crate::{
   config::RingConfig,
   kernel::sim::{Release, Sim, SimFd},
   list::NONE,
+  ring::RxBuf,
 };
 
 /// The slots of the pool, which the receives and the reads share.
@@ -28,6 +29,8 @@ struct Expected {
   work: Work,
   /// The number of its socket in [`Model::sockets`], unless it has none.
   socket: Option<usize>,
+  /// Whether it sends a buffer that has come in.
+  forwards: bool,
   cancelled: bool,
 }
 
@@ -44,11 +47,36 @@ enum End {
   Stream {
     /// The other end, until it is closed.
     far: Option<SimFd>,
+    tcp: bool,
+    /// Whether the other end was closed before it had read everything.
+    reset: bool,
+    /// Whether the ring has ended the direction in which it receives.
+    shut: bool,
     /// What it has sent, and nobody has received.
     sent: VecDeque<u8>,
+    /// What the ring has said that it has sent, and what the other end has read, as
+    /// far as only one of the two is known.
+    said: VecDeque<u8>,
+    read: VecDeque<u8>,
   },
   /// The peers that wait to be accepted, by their ports.
   Listener(BTreeMap<u16, SimFd>),
+  /// Nothing yet, or a listener that it was to connect to. It gets one such chance.
+  Nobody(Option<SimFd>),
+}
+
+impl End {
+  fn stream(sim: &Sim, far: SimFd) -> Self {
+    Self::Stream {
+      tcp: sim.is_tcp(&far),
+      far: Some(far),
+      reset: false,
+      shut: false,
+      sent: VecDeque::new(),
+      said: VecDeque::new(),
+      read: VecDeque::new(),
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +103,38 @@ struct Model {
   next_token: u64,
   next_byte: u8,
   next_port: u16,
+}
+
+/// Actions that a script can ask for. Each goes with a number, which says to what it
+/// is done, or how.
+pub(crate) mod act {
+  /// The ring gets a stream: TCP, or of Unix sockets if the number is odd.
+  pub(crate) const STREAM: u8 = 0;
+  /// Waits until a socket can be read, once.
+  pub(crate) const POLL: u8 = 3;
+  /// The same, again and again.
+  pub(crate) const STANDING_POLL: u8 = 4;
+  pub(crate) const RECEIVE: u8 = 6;
+  /// Cancels an operation that is not over.
+  pub(crate) const CANCEL: u8 = 10;
+  pub(crate) const CLOSE: u8 = 11;
+  /// A turn. With the number 0 it does not wait.
+  pub(crate) const TURN: u8 = 12;
+  /// Reads so many events.
+  pub(crate) const EVENTS: u8 = 15;
+  /// The far end of a stream closes with the number 0, and sends a byte with 1.
+  pub(crate) const FAR_END: u8 = 18;
+  /// Sends. With the number 8 that is more than a socket holds.
+  pub(crate) const SEND: u8 = 23;
+}
+
+/// Runs a script on the newest release, with a ring for four operations, four sockets
+/// and one receive buffer. A step is an action, the number that goes with it, and the
+/// kernel's next choice.
+#[cfg(test)]
+pub(crate) fn run_script(steps: &[[u8; 3]]) {
+  const HEAD: &[u8] = &[3; 4];
+  run(&[HEAD, steps.as_flattened()].concat());
 }
 
 /// Runs a ring through what `bytes` say, and panics if it does anything that the
@@ -126,42 +186,46 @@ pub(crate) fn run(bytes: &[u8]) {
 
 impl Model {
   fn step(&mut self, action: u8, which: usize) {
-    match action % 24 {
-      0 => {
+    match action % 32 {
+      act::STREAM => {
         let (near, far) = if which.is_multiple_of(2) {
           self.sim.connection()
         } else {
           self.sim.pair()
         };
-        let far = Some(far);
-        let sent = VecDeque::new();
-        self.adopt(near, End::Stream { far, sent });
+        let end = End::stream(&self.sim, far);
+        self.adopt(near, end);
       }
       1 => {
         let listener = self.sim.listener(which.is_multiple_of(2));
         self.adopt(listener, End::Listener(BTreeMap::new()));
       }
       2 => self.start(Work::Nop, which),
-      3 => self.start(poll(false), which),
-      4 => self.start(poll(true), which),
+      act::POLL => self.start(poll(false), which),
+      act::STANDING_POLL => self.start(poll(true), which),
       5 => self.start(Work::Read, which),
-      6..=8 => self.start(Work::Recv { group: 0 }, which),
+      act::RECEIVE..=8 => self.start(Work::Recv { group: 0 }, which),
       9 => self.start(ACCEPT, which),
-      10 => self.cancel(which),
-      11 => self.close(which),
-      12..=14 => self.turn(which),
-      15..=17 => {
+      act::CANCEL => self.cancel(which),
+      act::CLOSE => self.close(which),
+      act::TURN..=14 => self.turn(which),
+      act::EVENTS..=17 => {
         for _ in 0..which % 4 {
           self.next();
         }
       }
-      18 | 19 => self.far_end(which),
+      act::FAR_END..=19 => self.far_end(which),
       20 | 21 => {
         if let Some(lease) = self.held.pop_front() {
           self.ring.recycle(lease);
         }
       }
       22 => drop(self.held.pop_back()),
+      act::SEND..=25 => self.start(Work::Send, which),
+      26 | 27 => self.far_reads(which),
+      28 => self.adopt(self.sim.socket(), End::Nobody(None)),
+      29 => self.start(Work::Connect, which),
+      30 => self.shutdown(which),
       _ => {
         self.sim.signal(&self.counter);
         self.woken = true;
@@ -216,8 +280,12 @@ impl Model {
       if reads && self.has(socket, Work::Read) || work == Work::Read && self.has(socket, receives) {
         return;
       }
-      let listens = matches!(self.sockets[socket].end, End::Listener(_));
-      if listens != (work == ACCEPT) {
+      let fits = match self.sockets[socket].end {
+        End::Listener(_) => work == ACCEPT,
+        End::Nobody(ref listener) => work == Work::Connect && listener.is_none(),
+        End::Stream { .. } => work != ACCEPT && work != Work::Connect,
+      };
+      if !fits {
         return;
       }
     } else if work != Work::Nop {
@@ -229,6 +297,7 @@ impl Model {
     let open = socket.is_none_or(|socket| self.sockets[socket].state == ModelState::Open);
     let mut room = self.live.len() < self.sizes.ops() as usize;
     let mut expected = SubmitError::Full;
+    let mut forwards = false;
     let answer = match (work, key) {
       (Work::Recv { group }, Some(key)) => {
         if open && self.has(socket.unwrap(), work) {
@@ -239,6 +308,28 @@ impl Model {
       (Work::Accept { .. }, Some(key)) => {
         room &= self.places() < self.sizes.sockets() as usize;
         self.ring.accept(key, token)
+      }
+      (Work::Connect, Some(key)) => {
+        let listener = self.sim.listener(true);
+        let to = self.sim.address(&listener);
+        let answer = self.ring.connect(key, to, token);
+        if answer.is_ok() {
+          self.sockets[socket.unwrap()].end = End::Nobody(Some(listener));
+        }
+        answer
+      }
+      (Work::Send, Some(key)) => {
+        if open && self.has(socket.unwrap(), work) {
+          (room, expected) = (false, SubmitError::SendInFlight);
+        }
+        let bytes = self.something_to_send(which);
+        let len = bytes.data().len();
+        forwards = matches!(bytes, TxBuf::Received(_));
+        self.ring.send(key, bytes, token).map_err(|(error, bytes)| {
+          assert_eq!(bytes.data().len(), len, "the bytes come back");
+          self.give_back(bytes);
+          error
+        })
       }
       _ => {
         let lease = match work {
@@ -265,6 +356,7 @@ impl Model {
           key,
           work,
           socket,
+          forwards,
           cancelled: false,
         };
         self.live.insert(token, expected);
@@ -275,6 +367,92 @@ impl Model {
       }
       Err(error) => assert_eq!(error, SubmitError::UnknownSocket),
     }
+  }
+
+  /// A buffer that has come in, if there is one, or new bytes: now and then more
+  /// than a socket holds.
+  fn something_to_send(&mut self, which: usize) -> TxBuf {
+    if which % 4 == 1
+      && let Some(lease) = self.held.pop_front()
+    {
+      return TxBuf::Received(RxBuf::new(lease, 0));
+    }
+    let len = [3, 0, 7000, 500][which / 4 % 4];
+    self.new_bytes(len).into()
+  }
+
+  fn new_bytes(&mut self, len: usize) -> Vec<u8> {
+    let next = || {
+      self.next_byte = self.next_byte.wrapping_add(1);
+      self.next_byte
+    };
+    core::iter::repeat_with(next).take(len).collect()
+  }
+
+  /// What was to be sent comes back. A buffer that has come in goes to the kernel.
+  fn give_back(&mut self, bytes: TxBuf) {
+    if let TxBuf::Received(buf) = bytes {
+      self.ring.recycle(buf.into_lease());
+    }
+  }
+
+  /// The other end of a socket reads some of what has come, or all.
+  fn far_reads(&mut self, which: usize) {
+    if self.sockets.is_empty() {
+      return;
+    }
+    let number = which / 2 % self.sockets.len();
+    let most = if which.is_multiple_of(2) {
+      100
+    } else {
+      usize::MAX
+    };
+    self.read_from(number, most);
+  }
+
+  /// Reads at the other end of a socket, and holds that against what the ring says.
+  fn read_from(&mut self, number: usize, most: usize) {
+    if let End::Stream {
+      far: Some(far),
+      said,
+      read,
+      ..
+    } = &mut self.sockets[number].end
+    {
+      read.extend(self.sim.read(far, most));
+      let both = said.len().min(read.len());
+      assert!(said.drain(..both).eq(read.drain(..both)), "other bytes");
+    }
+  }
+
+  /// Ends one direction of a socket, or both. With the one in which it receives, its
+  /// receive is cancelled.
+  fn shutdown(&mut self, which: usize) {
+    if self.sockets.is_empty() {
+      return;
+    }
+    let number = which % self.sockets.len();
+    let directions = [Shutdown::Write, Shutdown::Read, Shutdown::Both];
+    let how = directions[which / self.sockets.len() % 3];
+    let hears_nothing = how != Shutdown::Write;
+    let socket = &mut self.sockets[number];
+    let expected = match (socket.state, &mut socket.end) {
+      (ModelState::Open, End::Stream { shut, .. }) => {
+        *shut |= hears_nothing;
+        for expected in self.live.values_mut() {
+          let receives = expected.work == Work::Recv { group: 0 };
+          expected.cancelled |= hears_nothing && receives && expected.socket == Some(number);
+        }
+        Ok(())
+      }
+      (ModelState::Open, End::Nobody(None)) => {
+        let errno = OsError::new(Errno::NOTCONN);
+        Err(ShutdownError::Refused(errno))
+      }
+      (ModelState::Open, End::Nobody(Some(_)) | End::Listener(_)) => return,
+      _ => Err(ShutdownError::UnknownSocket),
+    };
+    assert_eq!(self.ring.shutdown(socket.key, how), expected);
   }
 
   fn cancel(&mut self, which: usize) {
@@ -332,21 +510,28 @@ impl Model {
     let socket = &mut self.sockets[number];
     let open = socket.state == ModelState::Open;
     match &mut socket.end {
-      End::Stream { far, .. } if which.is_multiple_of(8) => *far = None,
-      End::Stream { far, sent } => {
+      End::Stream { far, reset, .. } if which.is_multiple_of(8) => {
+        if let Some(far) = far.take() {
+          *reset = self.sim.unread(&far) > 0;
+        }
+      }
+      // Behind an end that the ring has set, a Unix socket's peer cannot send, and
+      // what TCP brings may come before a receive has told of that end or after it.
+      End::Stream { shut: true, .. } => {}
+      End::Stream { far, sent, .. } => {
         // Now and then more than one buffer holds.
         let len = if which % 64 == 7 { 5000 } else { 1 };
         if let Some(far) = far {
-          let bytes: Vec<u8> = (0..len)
-            .map(|_| {
-              self.next_byte = self.next_byte.wrapping_add(1);
-              self.next_byte
-            })
-            .collect();
+          let next = || {
+            self.next_byte = self.next_byte.wrapping_add(1);
+            self.next_byte
+          };
+          let bytes: Vec<u8> = core::iter::repeat_with(next).take(len).collect();
           self.sim.send(far, &bytes);
           sent.extend(bytes);
         }
       }
+      End::Nobody(_) => {}
       End::Listener(peers) if open => {
         self.next_port += 1;
         let port = self.next_port.to_be_bytes();
@@ -383,6 +568,7 @@ impl Model {
         assert_eq!(expected.key, op);
         assert_eq!(lease.is_some(), expected.work == Work::Read);
         match result {
+          Err(Errno::CONNRESET) => assert!(self.was_reset(expected.socket.unwrap())),
           Err(errno) => {
             assert_eq!(errno, Errno::CANCELED);
             assert!(expected.cancelled, "nobody has cancelled it");
@@ -416,7 +602,9 @@ impl Model {
           // The simulated kernel has ended it so often.
           RecvEnd::Failed(error) => {
             let own = [Errno::CANCELED, Errno::INTR].map(OsError::new);
-            assert!(own.contains(&error), "{error}");
+            let reset = error == OsError::new(Errno::CONNRESET);
+            let was_reset = reset && self.was_reset(expected.socket.unwrap());
+            assert!(own.contains(&error) || was_reset, "{error}");
           }
         }
       }
@@ -434,10 +622,7 @@ impl Model {
             self.sockets.push(ModelSocket {
               key,
               state: ModelState::Open,
-              end: End::Stream {
-                far: Some(far),
-                sent: VecDeque::new(),
-              },
+              end: End::stream(&self.sim, far),
             });
           }
           Err(errno) => {
@@ -445,6 +630,50 @@ impl Model {
             assert!(expected.cancelled, "nobody has cancelled it");
           }
         }
+      }
+      Happened::Connected { token, result } => {
+        let expected = self.over(token);
+        assert_eq!(expected.work, Work::Connect);
+        match result {
+          Ok(()) => {
+            let end = &mut self.sockets[expected.socket.unwrap()].end;
+            let End::Nobody(Some(listener)) = end else {
+              panic!("nobody was there to connect to");
+            };
+            let far = self.sim.accept(listener);
+            *end = End::stream(&self.sim, far);
+          }
+          Err(errno) => {
+            assert_eq!(errno, Errno::CANCELED);
+            assert!(expected.cancelled, "nobody has cancelled it");
+          }
+        }
+      }
+      Happened::Sent {
+        token,
+        sent,
+        failed,
+        bytes,
+      } => {
+        let expected = self.over(token);
+        assert_eq!(expected.work, Work::Send);
+        let len = bytes.data().len();
+        assert!(sent == len && (failed.is_none() || len == 0) || sent < len && failed.is_some());
+        let socket = expected.socket.unwrap();
+        if let End::Stream { said, .. } = &mut self.sockets[socket].end {
+          said.extend(&bytes.data()[..sent]);
+        }
+        self.read_from(socket, 0);
+        match failed {
+          Some(Errno::CANCELED) => assert!(expected.cancelled, "nobody has cancelled it"),
+          // The simulated kernel has ended it so often, or the connection is gone.
+          Some(errno) => assert!(matches!(
+            errno,
+            Errno::INTR | Errno::NOMEM | Errno::PIPE | Errno::CONNRESET
+          )),
+          None => {}
+        }
+        self.give_back(bytes);
       }
       Happened::Closed { token } => {
         let closed = ModelState::Closing(token);
@@ -457,9 +686,10 @@ impl Model {
         let ends: Vec<&SimFd> = match &socket.end {
           End::Stream { far, .. } => far.iter().collect(),
           End::Listener(peers) => peers.values().collect(),
+          End::Nobody(_) => Vec::new(),
         };
         for end in ends {
-          assert!(self.sim.at_end(end), "the descriptor is still open");
+          assert!(self.sim.is_alone(end), "the descriptor is still open");
         }
       }
       Happened::Woken => {
@@ -489,7 +719,17 @@ impl Model {
 
   /// Whether a socket has nothing more to give.
   fn ended(&self, socket: usize) -> bool {
-    matches!(&self.sockets[socket].end, End::Stream { far: None, sent } if sent.is_empty())
+    match &self.sockets[socket].end {
+      End::Stream {
+        far, shut, sent, ..
+      } => (far.is_none() || *shut) && sent.is_empty(),
+      _ => false,
+    }
+  }
+
+  /// Whether the peer has closed its end before it had read everything.
+  fn was_reset(&self, socket: usize) -> bool {
+    matches!(self.sockets[socket].end, End::Stream { reset: true, .. })
   }
 
   /// Holds the ring's accounts of what the kernel has against the kernel's.
@@ -528,7 +768,8 @@ impl Model {
     );
     let (lent, doubtful) = self.ring.buffers();
     let reads = self.live.values().filter(|it| it.work == Work::Read);
-    let taken = self.held.len() + reads.count() + (lent + doubtful) as usize;
+    let forwarded = self.live.values().filter(|it| it.forwards);
+    let taken = self.held.len() + reads.count() + forwarded.count() + (lent + doubtful) as usize;
     assert_eq!(taken + self.free(), usize::from(SLOTS), "a slot is missing");
   }
 
@@ -537,7 +778,8 @@ impl Model {
   }
 
   /// Everything that was sent to a receive arrives, and the end behind it, once
-  /// there are buffers.
+  /// there are buffers. Everything that the ring sends goes out, once the peers
+  /// read.
   fn drain(&mut self) {
     self.held.clear();
     for expected in self.live.values_mut() {
@@ -554,15 +796,45 @@ impl Model {
       );
       while self.next() {}
       self.held.clear();
+      for number in 0..self.sockets.len() {
+        self.read_from(number, usize::MAX);
+      }
+      let sends = self.live.values().any(|it| it.work == Work::Send);
       let receives = Work::Recv { group: 0 };
       let mut receives = self
         .live
         .values()
         .filter(|it| it.work == receives && !it.cancelled);
-      let missing = receives.any(|it| {
-        let end = it.socket.map(|socket| &self.sockets[socket].end);
-        matches!(end, Some(End::Stream { far, sent }) if far.is_none() || !sent.is_empty())
-      });
+      let comes = |it: &Expected| match &self.sockets[it.socket.unwrap()].end {
+        End::Stream { shut: true, .. } => true,
+        // The kernel can keep silent about a reset.
+        End::Stream {
+          far: None,
+          tcp: true,
+          reset: true,
+          sent,
+          ..
+        } => !sent.is_empty(),
+        End::Stream { far, sent, .. } => far.is_none() || !sent.is_empty(),
+        _ => false,
+      };
+      let missing = receives.any(comes);
+      if sends {
+        self.turn_with(Wait::forever());
+        self.check();
+        continue;
+      }
+      for socket in &self.sockets {
+        if let End::Stream {
+          far: Some(_),
+          said,
+          read,
+          ..
+        } = &socket.end
+        {
+          assert!(said.is_empty() && read.is_empty(), "not all has arrived");
+        }
+      }
       // Errors can put every slot out of use, or every number. Then no buffer
       // comes any more.
       let (lent, doubtful) = self.ring.buffers();

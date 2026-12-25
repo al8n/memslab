@@ -4,7 +4,7 @@
 
 use std::{
   collections::VecDeque,
-  io::Write,
+  io::{Read, Write},
   net::{TcpListener, TcpStream},
   os::fd::{AsRawFd, OwnedFd},
   os::unix::net::UnixStream,
@@ -15,7 +15,7 @@ use std::{
 use memslab::{ClassSpec, PoolConfig};
 use rustix::{
   io::{Errno, read},
-  net::{AddressFamily, SocketFlags, SocketType, socketpair},
+  net::{AddressFamily, SocketFlags, SocketType, socket_with, socketpair},
 };
 
 use super::*;
@@ -326,6 +326,164 @@ fn everything_arrives_while_buffers_are_scarce() {
   held.clear();
   ring.finish(SECOND).unwrap();
   assert_eq!(pool.stats(class).unwrap().free(), 6);
+}
+
+/// A server that sends back what comes, and a client that sends and reads at the
+/// same time, much more than a socket holds. Once the server makes the connection,
+/// and once the client does.
+#[test]
+fn everything_comes_back() {
+  const LEN: usize = 5_000_000;
+  let pool = pool(8);
+  let class = class(&pool);
+  let config = RingConfig::new(4, 2).with_rx(4);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let address = listener.local_addr().unwrap();
+  for connects in [false, true] {
+    let client = if connects {
+      let flags = SocketFlags::CLOEXEC;
+      let near = socket_with(AddressFamily::INET, SocketType::STREAM, flags, None).unwrap();
+      let socket = ring.adopt(near).unwrap();
+      ring.connect(socket, address, 0).unwrap();
+      let connected = next(&mut ring);
+      assert!(
+        matches!(connected, Event::Connected { result: Ok(()), .. }),
+        "{connected:?}"
+      );
+      (socket, listener.accept().unwrap().0)
+    } else {
+      let far = TcpStream::connect(address).unwrap();
+      (
+        ring.adopt(listener.accept().unwrap().0.into()).unwrap(),
+        far,
+      )
+    };
+    let (socket, far) = client;
+    let writer = thread::spawn({
+      let mut far = far.try_clone().unwrap();
+      move || {
+        let bytes: Vec<u8> = (0..LEN).map(|at| byte(1, at)).collect();
+        far.write_all(&bytes).unwrap();
+        far.shutdown(Shutdown::Write).unwrap();
+      }
+    });
+    let reader = thread::spawn({
+      let mut far = far;
+      move || {
+        let mut bytes = Vec::new();
+        far.read_to_end(&mut bytes).unwrap();
+        bytes
+      }
+    });
+
+    ring.recv(socket, class, 1).unwrap();
+    let (mut waiting, mut sends, mut ended) = (VecDeque::new(), false, false);
+    while !(ended && waiting.is_empty() && !sends) {
+      match next(&mut ring) {
+        Event::Received { buf, .. } => waiting.push_back(buf),
+        Event::RecvEnded { why, .. } => {
+          assert_eq!(why, RecvEnd::Eof);
+          ended = true;
+        }
+        Event::Sent {
+          sent,
+          failed: None,
+          bytes: None,
+          ..
+        } => {
+          assert!(sent > 0);
+          sends = false;
+        }
+        other => panic!("nobody has asked for that: {other:?}"),
+      }
+      if !sends && let Some(buf) = waiting.pop_front() {
+        ring.send(socket, buf, 2).unwrap();
+        sends = true;
+      }
+    }
+    ring.shutdown(socket, Shutdown::Write).unwrap();
+    writer.join().unwrap();
+    let back = reader.join().unwrap();
+    assert!(back.len() == LEN && back.iter().enumerate().all(|(at, it)| *it == byte(1, at)));
+    ring.close(socket, 3).unwrap();
+    assert!(matches!(next(&mut ring), Event::Closed { token: 3 }));
+  }
+  let stats = ring.stats();
+  assert_eq!((stats.strays, stats.doubtful, stats.waiting), (0, 0, 0));
+  ring.finish(SECOND).unwrap();
+  assert_eq!(pool.stats(class).unwrap().free(), 8);
+}
+
+/// A send gives its bytes back, unless they lie in a buffer that has come in. A
+/// refusal gives everything back.
+#[test]
+fn what_is_sent_comes_back() {
+  let pool = pool(4);
+  let class = class(&pool);
+  let config = RingConfig::new(2, 2).with_rx(2);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let (near, mut far) = UnixStream::pair().unwrap();
+  let socket = ring.adopt(near.into()).unwrap();
+  let mut lease = pool.checkout_slot(class).unwrap();
+  lease.extend_from_slice(b"lease").unwrap();
+  ring.send(socket, lease, 1).unwrap();
+  let refused = ring.send(socket, vec![7; 3], 2).unwrap_err();
+  assert_eq!(refused.error(), SubmitError::SendInFlight);
+  let TxBuf::Vec(vec) = refused.into_inner() else {
+    panic!("not the vector");
+  };
+  let Event::Sent {
+    token: 1,
+    sent: 5,
+    failed: None,
+    bytes: Some(TxBuf::Lease(lease)),
+  } = next(&mut ring)
+  else {
+    panic!("not the lease");
+  };
+  assert_eq!(lease.data(), b"lease");
+  drop(lease);
+  ring.send(socket, vec, 3).unwrap();
+  assert!(matches!(
+    next(&mut ring),
+    Event::Sent { bytes: Some(TxBuf::Vec(vec)), .. } if vec == [7; 3]
+  ));
+
+  ring.recv(socket, class, 4).unwrap();
+  far.write_all(b"back").unwrap();
+  let Event::Received { buf, .. } = next(&mut ring) else {
+    panic!("not bytes");
+  };
+  let lent = ring.stats().lent;
+  ring.send(socket, buf, 5).unwrap();
+  while !matches!(
+    next(&mut ring),
+    Event::Sent {
+      token: 5,
+      bytes: None,
+      ..
+    }
+  ) {}
+  // The kernel has the buffer again.
+  assert!(ring.stats().lent >= lent);
+  let mut got = [0; 12];
+  far.read_exact(&mut got).unwrap();
+  assert_eq!(&got, b"lease\x07\x07\x07back");
+
+  let other = Ring::new(&config, &pool).unwrap();
+  drop(ring);
+  let mut ring = other;
+  let refused = ring.send(socket, vec![1], 6).unwrap_err();
+  assert_eq!(refused.error(), SubmitError::UnknownSocket);
+  assert_eq!(
+    ring.connect(socket, "127.0.0.1:1".parse().unwrap(), 7),
+    Err(SubmitError::UnknownSocket)
+  );
+  assert_eq!(
+    ring.shutdown(socket, Shutdown::Both),
+    Err(ShutdownError::UnknownSocket)
+  );
 }
 
 #[test]

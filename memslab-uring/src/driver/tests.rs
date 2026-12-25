@@ -26,6 +26,82 @@ proptest! {
   }
 }
 
+/// One script for each planted defect that `uring.yml` hands to the model. It goes to
+/// the place where the defect shows, so that it does not take luck to find it. Without
+/// a defect the model has nothing to say about any of them.
+mod scripts {
+  use super::model::{act::*, run_script};
+
+  /// The poll has completed before its cancel gets to the kernel.
+  #[test]
+  fn a_cancelled_operation_does_not_go_on() {
+    run_script(&[
+      [STREAM, 0, 0],
+      [STANDING_POLL, 0, 0],
+      [TURN, 0, 0],
+      [FAR_END, 1, 0],
+      [TURN, 0, 0],
+      [CANCEL, 0, 0],
+      [TURN, 0, 0],
+      [EVENTS, 1, 0],
+    ]);
+  }
+
+  #[test]
+  fn a_descriptor_waits_for_its_entries() {
+    run_script(&[[STREAM, 0, 0], [POLL, 0, 0], [TURN, 0, 0], [CLOSE, 0, 0]]);
+  }
+
+  /// The answer to the cancel comes before the last completion of the poll.
+  #[test]
+  fn a_slot_waits_for_its_last_completion() {
+    run_script(&[
+      [STREAM, 0, 0],
+      [POLL, 0, 0],
+      [TURN, 0, 0],
+      [CANCEL, 0, 0],
+      [TURN, 0, 0],
+      [EVENTS, 2, 0],
+    ]);
+  }
+
+  #[test]
+  fn a_buffer_is_lent_once() {
+    run_script(&[[TURN, 0, 0]]);
+  }
+
+  /// The bytes and the end are there before the receive.
+  #[test]
+  fn a_unix_socket_finds_its_end() {
+    run_script(&[
+      [STREAM, 1, 0],
+      [FAR_END, 1, 0],
+      [FAR_END, 0, 0],
+      [RECEIVE, 0, 0],
+    ]);
+  }
+
+  #[test]
+  fn a_send_goes_on_where_it_has_stopped() {
+    run_script(&[[STREAM, 0, 0], [SEND, 8, 0]]);
+  }
+
+  /// The kernel ends the receive with an error that names its buffer, and still has
+  /// the buffer: that takes its choices 1 and 3, behind a 0 for the call. Then the ring
+  /// lends what it can.
+  #[test]
+  fn a_buffer_that_an_error_has_named_is_not_free() {
+    run_script(&[
+      [STREAM, 0, 0],
+      [FAR_END, 1, 1],
+      [RECEIVE, 0, 3],
+      [TURN, 0, 0],
+      [EVENTS, 1, 0],
+      [TURN, 0, 0],
+    ]);
+  }
+}
+
 /// How large a ring is that receives into two slots of one class.
 fn sizes(ops: u32, sockets: u32, sq: u32) -> ResolvedRing {
   let config = RingConfig::new(ops, sockets).with_rx(2).with_sq(sq);
@@ -91,8 +167,17 @@ fn turn(ring: &mut Driver<Sim>) {
   ring.turn(Wait::now()).unwrap();
 }
 
+fn short(errno: Errno) -> String {
+  match errno {
+    Errno::CANCELED => "cancelled".to_owned(),
+    Errno::PIPE => "broken".to_owned(),
+    _ => errno.to_string(),
+  }
+}
+
 /// What happened, in short: `token=result` for a trial, `token<bytes` for what a
-/// receive has brought, `token!why` for its end, and a word for the rest.
+/// receive has brought, `token!why` for its end, `token>sent/all` for a send, and
+/// words for the rest.
 fn events(ring: &mut Driver<Sim>) -> Vec<String> {
   let mut events = Vec::new();
   while let Some(happened) = ring.next() {
@@ -106,6 +191,19 @@ fn events(ring: &mut Driver<Sim>) -> Vec<String> {
         format!("{token}<{}", String::from_utf8_lossy(lease.data()))
       }
       Happened::RecvEnded { token, why } => format!("{token}!{why:?}"),
+      Happened::Connected { token, result } => match result {
+        Ok(()) => format!("{token} connected"),
+        Err(errno) => format!("{token} not connected: {}", short(errno)),
+      },
+      Happened::Sent {
+        token,
+        sent,
+        failed,
+        bytes,
+      } => {
+        let failed = failed.map_or_else(String::new, |errno| format!(" {}", short(errno)));
+        format!("{token}>{sent}/{}{failed}", bytes.data().len())
+      }
       Happened::Went { token, result, .. } => format!("{token}+{result}"),
       Happened::Ended { token, result, .. } => match result {
         Ok(result) => format!("{token}={result}"),
@@ -1036,6 +1134,298 @@ fn a_buffer_goes_back_to_the_pool_where_it_has_to() {
   assert_eq!((ring.buffers().0, free(&pool)), (2, 2));
 }
 
+fn send(ring: &mut Driver<Sim>, socket: Key, bytes: impl Into<TxBuf>, token: u64) -> Key {
+  match ring.send(socket, bytes.into(), token) {
+    Ok(op) => op,
+    Err((error, _)) => panic!("{error}"),
+  }
+}
+
+/// The next thing that has happened, which has to be a send that is over.
+fn sent(ring: &mut Driver<Sim>) -> TxBuf {
+  match ring.next() {
+    Some(Happened::Sent { bytes, .. }) => bytes,
+    other => panic!("not a send: {other:?}"),
+  }
+}
+
+/// The bytes go out, and their memory comes back, whatever it is.
+#[test]
+fn a_send_gives_its_bytes_back() {
+  for release in Release::ALL {
+    let (sim, pool) = (Sim::new(release), pool());
+    let mut ring = ring_on(&sim, &pool);
+    let (socket, far) = adopt(&sim, &mut ring);
+    let (class, _) = pool.classes().next().unwrap();
+    let mut lease = pool.checkout_slot(class).unwrap();
+    lease.extend_from_slice(b"a lease, ").unwrap();
+    let place = lease.as_ptr();
+    send(&mut ring, socket, lease, 1);
+    turn(&mut ring);
+    match sent(&mut ring) {
+      TxBuf::Lease(lease) => assert_eq!(lease.as_ptr(), place),
+      other => panic!("not the lease: {other:?}"),
+    }
+    let vec = b"a vector, ".to_vec();
+    let place = vec.as_ptr();
+    send(&mut ring, socket, vec, 2);
+    turn(&mut ring);
+    match sent(&mut ring) {
+      TxBuf::Vec(vec) => assert_eq!(vec.as_ptr(), place),
+      other => panic!("not the vector: {other:?}"),
+    }
+    send(&mut ring, socket, Vec::new(), 3);
+    turn(&mut ring);
+    assert_eq!(events(&mut ring), ["3>0/0"]);
+    assert_eq!(sim.read(&far, 99), b"a lease, a vector, ");
+  }
+}
+
+/// A socket takes 6,000 bytes. The ring goes on with the rest when the peer has
+/// read some, and says so once.
+#[test]
+fn a_long_send_goes_on_by_itself() {
+  let (sim, mut ring) = ring(2);
+  let (socket, far) = adopt(&sim, &mut ring);
+  let bytes: Vec<u8> = (0..14_000_u32).map(|at| (at / 9) as u8).collect();
+  send(&mut ring, socket, bytes.clone(), 1);
+  let mut got = Vec::new();
+  for part in [6000, 6000, 2000] {
+    // The first turn sends, and the second one finds no room.
+    for _ in 0..2 {
+      turn(&mut ring);
+      assert_eq!(sim.unread(&far), part);
+      if part == 2000 {
+        assert_eq!(events(&mut ring), ["1>14000/14000"]);
+        break;
+      }
+      assert_eq!(events(&mut ring), NOTHING);
+    }
+    got.extend(sim.read(&far, usize::MAX));
+  }
+  assert_eq!(got, bytes);
+  // Three entries, and the ring's own poll.
+  assert_eq!(sim.taken(), 4);
+}
+
+#[test]
+fn a_socket_has_one_send_at_a_time() {
+  let (sim, mut ring) = ring(2);
+  let (socket, far) = adopt(&sim, &mut ring);
+  let (other, _other_far) = adopt(&sim, &mut ring);
+  send(&mut ring, socket, vec![1], 1);
+  let (error, bytes) = ring.send(socket, vec![2].into(), 2).unwrap_err();
+  assert_eq!((error, bytes.data()), (SubmitError::SendInFlight, &[2][..]));
+  ring.recv(other, 0, 3).unwrap();
+  let (error, bytes) = ring.send(other, vec![4].into(), 4).unwrap_err();
+  assert_eq!((error, bytes.data()), (SubmitError::Full, &[4][..]));
+  turn(&mut ring);
+  // It is over when its event was read, and not before.
+  let (error, _) = ring.send(socket, vec![5].into(), 5).unwrap_err();
+  assert_eq!(error, SubmitError::SendInFlight);
+  assert_eq!(events(&mut ring), ["1>1/1"]);
+  send(&mut ring, socket, vec![5], 5);
+  ring.close(socket, 6);
+  let (error, bytes) = ring.send(socket, vec![7].into(), 7).unwrap_err();
+  assert_eq!(
+    (error, bytes.data()),
+    (SubmitError::UnknownSocket, &[7][..])
+  );
+  assert_eq!(events(&mut ring), ["5>0/1 cancelled", "closed 6"]);
+  assert_eq!(sim.read(&far, 9), [1]);
+}
+
+/// One send is cancelled while it waits for room, one when it has sent a part that
+/// nobody has read of yet, and one goes with its socket. None of them goes on.
+#[test]
+fn a_send_that_was_cancelled_does_not_go_on() {
+  let (sim, mut ring) = ring(2);
+  let (socket, far) = adopt(&sim, &mut ring);
+  let op = send(&mut ring, socket, vec![1; 7000], 1);
+  turn(&mut ring);
+  assert!(ring.cancel(op));
+  assert_eq!(events(&mut ring), ["1>6000/7000 cancelled"]);
+  turn(&mut ring);
+  let op = send(&mut ring, socket, vec![2; 10], 2);
+  turn(&mut ring);
+  assert!(ring.cancel(op));
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["2>0/10 cancelled"]);
+  send(&mut ring, socket, vec![3; 10], 3);
+  turn(&mut ring);
+  ring.close(socket, 4);
+  assert_eq!(events(&mut ring), NOTHING);
+  assert!(!sim.is_alone(&far), "an entry names the descriptor");
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["3>0/10 cancelled", "closed 4"]);
+  assert_eq!(sim.read(&far, usize::MAX), [1; 6000]);
+  assert!(sim.is_alone(&far));
+}
+
+/// Nobody is at the other end. TCP finds out only when the answer to some bytes has
+/// come.
+#[test]
+fn a_send_to_nobody_fails() {
+  let (sim, mut ring) = ring(2);
+  let (unix, far) = adopt_unix(&sim, &mut ring);
+  drop(far);
+  let (tcp, far) = adopt(&sim, &mut ring);
+  drop(far);
+  for expected in [["1>0/3 broken", "2>3/3"], ["1>0/3 broken", "2>0/3 broken"]] {
+    send(&mut ring, unix, vec![1; 3], 1);
+    send(&mut ring, tcp, vec![2; 3], 2);
+    turn(&mut ring);
+    assert_eq!(events(&mut ring), expected);
+  }
+}
+
+/// The kernel can end a send for reasons of its own. The ring writes another entry,
+/// but not for ever, unless bytes have moved.
+#[test]
+fn a_send_that_keeps_ending_fails() {
+  // It takes all entries, and then ends the send with an interrupt.
+  let interrupt = [0, 1, 0];
+  let (sim, mut ring) = ring(2);
+  let (socket, far) = adopt(&sim, &mut ring);
+  turn(&mut ring);
+  send(&mut ring, socket, vec![1; 6100], 1);
+  for _ in 0..7 {
+    sim.choose(interrupt);
+    turn(&mut ring);
+    assert_eq!(events(&mut ring), NOTHING);
+  }
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), NOTHING);
+  assert_eq!(sim.read(&far, usize::MAX).len(), 6000);
+  // Now it counts from the start again.
+  for _ in 0..7 {
+    sim.choose(interrupt);
+    turn(&mut ring);
+    assert_eq!(events(&mut ring), NOTHING);
+  }
+  sim.choose(interrupt);
+  turn(&mut ring);
+  let failed = format!("1>6000/6100 {}", Errno::INTR);
+  assert_eq!(events(&mut ring), [failed]);
+}
+
+/// The kernel says that it has taken none of the bytes, and names no error.
+#[test]
+fn a_send_that_takes_nothing_is_an_input_output_error() {
+  let (sim, mut ring) = ring(2);
+  let (socket, _far) = adopt(&sim, &mut ring);
+  sim.fill(ring.descriptor(socket).unwrap());
+  let op = send(&mut ring, socket, vec![1; 3], 1);
+  turn(&mut ring);
+  sim.forge(Completion::new(op.pack(), 0, IoringCqeFlags::empty()));
+  let expected = format!("1>0/3 {}", Errno::IO);
+  assert_eq!(events(&mut ring), [expected]);
+}
+
+#[test]
+fn a_connect_ends_when_there_is_an_answer() {
+  let (sim, mut ring) = ring(8);
+  let listener = sim.listener(true);
+  let to = sim.address(&listener);
+  let socket = ring.adopt(sim.socket()).unwrap();
+  ring.connect(socket, to, 1).unwrap();
+  assert_eq!(events(&mut ring), NOTHING);
+  ring.turn(Wait::forever()).unwrap();
+  assert_eq!(events(&mut ring), ["1 connected"]);
+  let far = sim.accept(&listener);
+  send(&mut ring, socket, b"hello".to_vec(), 2);
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["2>5/5"]);
+  assert_eq!(sim.read(&far, 9), b"hello");
+
+  // Nobody listens there any more.
+  drop(listener);
+  let refused = ring.adopt(sim.socket()).unwrap();
+  ring.connect(refused, to, 3).unwrap();
+  ring.turn(Wait::forever()).unwrap();
+  let expected = format!("3 not connected: {}", Errno::CONNREFUSED);
+  assert_eq!(events(&mut ring), [expected]);
+}
+
+/// Nobody answers. A connect can be ended before it has an entry, and after that.
+/// Then the socket is of no use any more.
+#[test]
+fn a_connect_that_waits_can_be_ended() {
+  let (sim, mut ring) = ring(8);
+  let full = sim.listener_for(0, true);
+  let to = sim.address(&full);
+  let socket = ring.adopt(sim.socket()).unwrap();
+  let early = ring.connect(socket, to, 1).unwrap();
+  assert!(ring.cancel(early));
+  assert_eq!(events(&mut ring), ["1 not connected: cancelled"]);
+  let late = ring.connect(socket, to, 2).unwrap();
+  turn(&mut ring);
+  assert!(ring.cancel(late));
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["2 not connected: cancelled"]);
+  ring.connect(socket, to, 3).unwrap();
+  turn(&mut ring);
+  let already = format!("3 not connected: {}", Errno::ALREADY);
+  assert_eq!(events(&mut ring), [already]);
+
+  let socket = ring.adopt(sim.socket()).unwrap();
+  ring.connect(socket, to, 4).unwrap();
+  turn(&mut ring);
+  ring.close(socket, 5);
+  assert_eq!(ring.connect(socket, to, 6), Err(SubmitError::UnknownSocket));
+  turn(&mut ring);
+  let expected = ["4 not connected: cancelled", "closed 5"];
+  assert_eq!(events(&mut ring), expected);
+}
+
+/// A shutdown takes effect at once. The other direction goes on.
+#[test]
+fn one_direction_can_end() {
+  let (sim, mut ring) = ring(8);
+  let (socket, far) = adopt(&sim, &mut ring);
+  ring.recv(socket, 0, 1).unwrap();
+  sim.fill(ring.descriptor(socket).unwrap());
+  send(&mut ring, socket, vec![1], 2);
+  turn(&mut ring);
+  assert_eq!(ring.shutdown(socket, Shutdown::Write), Ok(()));
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["2>0/1 broken"]);
+  sim.send(&far, b"still here");
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["1<still here"]);
+
+  let alone = ring.adopt(sim.socket()).unwrap();
+  let refused = ShutdownError::Refused(OsError::new(Errno::NOTCONN));
+  assert_eq!(ring.shutdown(alone, Shutdown::Both), Err(refused));
+  ring.close(alone, 3);
+  let unknown = Err(ShutdownError::UnknownSocket);
+  assert_eq!(ring.shutdown(alone, Shutdown::Both), unknown);
+}
+
+/// With the direction in which a socket receives, its receive ends. What has come by
+/// then is still there for another one, and the end behind it. The simulated kernel
+/// panics in a wait that nothing ends.
+#[test]
+fn a_receive_ends_with_its_direction() {
+  for how in [Shutdown::Read, Shutdown::Both] {
+    let (sim, mut ring) = ring(8);
+    let ends = [adopt(&sim, &mut ring), adopt_unix(&sim, &mut ring)];
+    for (socket, far) in &ends {
+      ring.recv(*socket, 0, 1).unwrap();
+      turn(&mut ring);
+      sim.send(far, b"abc");
+      assert_eq!(ring.shutdown(*socket, how), Ok(()));
+      turn(&mut ring);
+      assert_eq!(events(&mut ring), ["1!Cancelled"]);
+      ring.recv(*socket, 0, 2).unwrap();
+      for expected in ["2<abc", "2!Eof"] {
+        ring.turn(Wait::forever()).unwrap();
+        assert_eq!(events(&mut ring), [expected]);
+      }
+    }
+  }
+}
+
 /// The `sockaddr` of 192.0.2.1, port 7.
 fn peer() -> Vec<u8> {
   [&2_u16.to_ne_bytes()[..], &[0, 7, 192, 0, 2, 1], &[0; 8]].concat()
@@ -1209,6 +1599,30 @@ mod leak {
     assert_eq!(sim.finish_orphans(), 3);
   }
 
+  /// The kernel reads the bytes of two sends after the ring has gone.
+  #[test]
+  fn leak_the_bytes_that_the_kernel_reads() {
+    let (sim, pool) = (Sim::new(Release::V6_1), pool());
+    let mut ring = ring_on(&sim, &pool);
+    let (class, _) = pool.classes().next().unwrap();
+    let mut lease = pool.checkout_slot(class).unwrap();
+    lease.extend_from_slice(b"some bytes").unwrap();
+    let mut fars = Vec::new();
+    for (token, bytes) in (1..).zip([TxBuf::from(lease), TxBuf::from(vec![7; 100])]) {
+      let (socket, far) = adopt(&sim, &mut ring);
+      sim.fill(ring.descriptor(socket).unwrap());
+      send(&mut ring, socket, bytes, token);
+      fars.push(far);
+    }
+    turn(&mut ring);
+    sim.rule(|rules| rules.no_cancel = true);
+    // The sends, and the ring's own poll.
+    assert_eq!(ring.finish(Duration::ZERO), 3);
+    drop(ring);
+    drop(pool);
+    assert_eq!(sim.finish_orphans(), 3);
+  }
+
   /// A ring for which bytes and a connection have come, and the other ends of its
   /// connections. The completions of both lie behind one that a receive never had, if
   /// there is one: a length, and the flags.
@@ -1264,6 +1678,25 @@ mod leak {
       assert_eq!(sim.open(), ends.len() + 1);
       drop(pool);
       assert_eq!(sim.finish_orphans(), 3);
+    }
+  }
+
+  /// The kernel has sent more bytes than there were. So nobody knows what it reads,
+  /// and nobody gets the memory of the send.
+  #[test]
+  fn leak_after_a_send_that_cannot_be() {
+    for count in [4, i32::MAX] {
+      let (sim, mut ring) = ring(2);
+      let (socket, _far) = adopt(&sim, &mut ring);
+      sim.fill(ring.descriptor(socket).unwrap());
+      let op = send(&mut ring, socket, vec![1; 3], 1);
+      turn(&mut ring);
+      sim.forge(Completion::new(op.pack(), count, IoringCqeFlags::empty()));
+      assert_eq!(events(&mut ring), NOTHING);
+      assert_eq!(ring.turn(Wait::now()), Err(TurnError::Lost));
+      drop(ring);
+      // The send, which reads its bytes now, and the ring's own poll.
+      assert_eq!(sim.finish_orphans(), 2);
     }
   }
 

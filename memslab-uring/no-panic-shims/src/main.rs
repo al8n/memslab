@@ -28,7 +28,7 @@
 
 use std::{
   hint::black_box,
-  net::{TcpListener, TcpStream},
+  net::{Shutdown, SocketAddr, TcpListener, TcpStream},
   os::fd::{AsRawFd, OwnedFd},
   process::ExitCode,
   time::Duration,
@@ -36,11 +36,12 @@ use std::{
 
 use memslab::{LocalSlabPool, PoolConfig, SizeClass, SlabLease};
 use memslab_uring::{
-  Event, OpId, Refused, ResolvedRing, Ring, RingConfig, RxBuf, Socket, Unfinished, Wait, Waker,
+  Event, OpId, Refused, ResolvedRing, Ring, RingConfig, RxBuf, Socket, TxBuf, Unfinished, Wait,
+  Waker,
 };
 use rustix::{
   io::write,
-  net::{AddressFamily, SocketFlags, SocketType, socketpair},
+  net::{AddressFamily, SocketFlags, SocketType, socket_with, socketpair},
 };
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
@@ -126,6 +127,29 @@ shims! {
     buf.into_lease()
   }
 
+  fn shim_connect(ring: &mut Ring, socket: Socket, to: SocketAddr, token: u64) -> Option<OpId> {
+    ring.connect(socket, to, token).ok()
+  }
+
+  /// A send, or a refusal whose bytes are dropped here: a lease, a vector, or a
+  /// buffer that was received.
+  fn shim_send(ring: &mut Ring, socket: Socket, bytes: TxBuf, token: u64) -> Option<OpId> {
+    ring.send(socket, bytes, token).ok()
+  }
+
+  /// A refusal, which gives the bytes back.
+  fn shim_send_refused(ring: &mut Ring, socket: Socket, bytes: TxBuf) -> Option<TxBuf> {
+    ring.send(socket, bytes, 0).err().map(Refused::into_inner)
+  }
+
+  fn shim_tx_data(bytes: &TxBuf) -> usize {
+    bytes.data().len()
+  }
+
+  fn shim_shutdown(ring: &mut Ring, socket: Socket, how: Shutdown) -> bool {
+    ring.shutdown(socket, how).is_ok()
+  }
+
   fn shim_close(ring: &mut Ring, socket: Socket, token: u64) -> bool {
     ring.close(socket, token).is_ok()
   }
@@ -139,7 +163,8 @@ shims! {
   }
 
   /// The next event, dropped here: 0 for none, 1 for a wake, 2 for a close, 3
-  /// for the end of a receive, 4 for bytes, and 5 for an accept.
+  /// for the end of a receive, 4 for bytes, 5 for a send, 6 for a connection, and 7
+  /// for the rest.
   fn shim_next_event(ring: &mut Ring) -> u32 {
     match ring.next_event() {
       None => 0,
@@ -147,7 +172,9 @@ shims! {
       Some(Event::Closed { .. }) => 2,
       Some(Event::RecvEnded { .. }) => 3,
       Some(Event::Received { .. }) => 4,
-      Some(_) => 5,
+      Some(Event::Sent { .. }) => 5,
+      Some(Event::Connected { result: Ok(()), .. }) => 6,
+      Some(_) => 7,
     }
   }
 
@@ -155,6 +182,14 @@ shims! {
   fn shim_received(ring: &mut Ring) -> Option<RxBuf> {
     match ring.next_event() {
       Some(Event::Received { buf, .. }) => Some(buf),
+      _ => None,
+    }
+  }
+
+  /// The memory that the next event gives back, or nothing if it does not.
+  fn shim_sent(ring: &mut Ring) -> Option<TxBuf> {
+    match ring.next_event() {
+      Some(Event::Sent { bytes, .. }) => bytes,
       _ => None,
     }
   }
@@ -333,6 +368,66 @@ fn call_every_receiving_shim(tally: &mut Tally, pool: &LocalSlabPool) {
   );
 }
 
+/// The way of a client: it connects, sends whatever there is to send, and shuts
+/// the connection down.
+fn call_every_sending_shim(tally: &mut Tally, pool: &LocalSlabPool) {
+  let class = black_box(pool.classes().next().expect("a class").0);
+  let config = RingConfig::new(4, 2).with_rx(4);
+  let mut ring = Ring::new(&config, pool).expect("a ring");
+  let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+  let address = black_box(listener.local_addr().expect("its address"));
+  let flags = SocketFlags::CLOEXEC;
+  let near = socket_with(AddressFamily::INET, SocketType::STREAM, flags, None);
+  let socket = shim_adopt(&mut ring, near.expect("a socket")).expect("a place");
+  let socket = black_box(socket);
+  let connect = shim_connect(&mut ring, socket, address, 1);
+  tally.expect("connect", connect.is_some());
+  tally.expect("turn, connected", shim_turn(&mut ring, Wait::forever()));
+  tally.expect("next event, connected", shim_next_event(&mut ring) == 6);
+  let (peer, _) = listener.accept().expect("the connection");
+
+  let mut lease = pool.checkout_slot(class).expect("a slot");
+  lease
+    .extend_from_slice(b"some bytes")
+    .expect("room for them");
+  let lease = black_box(TxBuf::from(lease));
+  tally.expect("tx data", shim_tx_data(&lease) == 10);
+  tally.expect("send", shim_send(&mut ring, socket, lease, 2).is_some());
+  let vec = || black_box(TxBuf::from(b"and more".to_vec()));
+  tally.expect(
+    "send, again",
+    shim_send(&mut ring, socket, vec(), 3).is_none(),
+  );
+  let refused = shim_send_refused(&mut ring, socket, vec());
+  tally.expect("send, refused", refused.is_some());
+  tally.expect("turn, sent", shim_turn(&mut ring, Wait::forever()));
+  let lease = shim_sent(&mut ring);
+  tally.expect("sent", matches!(lease, Some(TxBuf::Lease(_))));
+  tally.expect(
+    "send, a vector",
+    shim_send(&mut ring, socket, vec(), 4).is_some(),
+  );
+  tally.expect("turn, sent", shim_turn(&mut ring, Wait::forever()));
+  tally.expect("next event, sent", shim_next_event(&mut ring) == 5);
+
+  tally.expect("recv", shim_recv(&mut ring, socket, class, 5).is_some());
+  write(&peer, b"back").expect("room for them");
+  tally.expect("turn, received", shim_turn(&mut ring, Wait::forever()));
+  let buf = shim_received(&mut ring).expect("the bytes");
+  let buf = black_box(TxBuf::from(buf));
+  tally.expect(
+    "send, a buffer",
+    shim_send(&mut ring, socket, buf, 6).is_some(),
+  );
+  tally.expect("turn, sent", shim_turn(&mut ring, Wait::forever()));
+  tally.expect("sent, a buffer", shim_sent(&mut ring).is_none());
+  let how = black_box(Shutdown::Both);
+  tally.expect("shutdown", shim_shutdown(&mut ring, socket, how));
+  // A send that is in the ring when that goes.
+  tally.expect("send", shim_send(&mut ring, socket, vec(), 7).is_some());
+  tally.expect("drop, with a send", shim_drop(ring));
+}
+
 fn main() -> ExitCode {
   if std::env::args().nth(1).as_deref() == Some("--list") {
     for name in SHIMS {
@@ -355,6 +450,7 @@ fn main() -> ExitCode {
     }
   }
   call_every_receiving_shim(&mut tally, &pool);
+  call_every_sending_shim(&mut tally, &pool);
   println!("{} calls, {} wrong", tally.calls, tally.wrong.len());
   if tally.wrong.is_empty() {
     ExitCode::SUCCESS
