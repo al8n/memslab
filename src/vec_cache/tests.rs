@@ -1,6 +1,6 @@
 use std::{format, vec::Vec};
 
-use super::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig};
+use super::{LocalVecCache, Recycled, VecCacheConfig};
 use crate::VecCacheError;
 
 const SECRET: &[u8; 12] = b"SECRETSECRET";
@@ -155,33 +155,6 @@ fn stats_count_each_refusal() {
 }
 
 #[test]
-fn in_flight_complete_returns_the_same_vec() {
-  let cache = LocalVecCache::new(VecCacheConfig::new(1, 64)).unwrap();
-  let mut v = cache.take().unwrap();
-  v.extend_from_slice(SECRET);
-  let ptr = v.as_ptr();
-  let len = v.len();
-  let cap = v.capacity();
-
-  let held = InFlightVec::new(v);
-  assert_eq!(held.as_ptr(), ptr);
-  assert_eq!(held.len(), len);
-  assert!(!held.is_empty());
-
-  let recovered = held.complete();
-  assert_eq!(recovered.as_ptr(), ptr);
-  assert_eq!(recovered.len(), len);
-  assert_eq!(recovered.capacity(), cap);
-  assert_eq!(&recovered[..], SECRET);
-  assert_eq!(cache.recycle(recovered), Recycled::Cached);
-
-  let empty_held = InFlightVec::new(Vec::new());
-  assert!(empty_held.is_empty());
-  assert_eq!(empty_held.len(), 0);
-  drop(empty_held.complete());
-}
-
-#[test]
 fn auto_traits() {
   trait AmbiguousIfSync<A> {
     fn some_item() {}
@@ -194,7 +167,6 @@ fn auto_traits() {
 
   assert_send::<LocalVecCache>();
   <LocalVecCache as AmbiguousIfSync<_>>::some_item();
-  assert_send_sync::<InFlightVec>();
   assert_send_sync::<VecCacheConfig>();
 }
 
@@ -203,14 +175,8 @@ fn debug_prints_no_byte() {
   let cache = LocalVecCache::new(VecCacheConfig::new(1, 64)).unwrap();
   let mut v = cache.take().unwrap();
   v.extend_from_slice(SECRET);
-  let held = InFlightVec::new(v);
-  let held_dbg = format!("{held:?}");
-  let v = held.complete();
   let _ = cache.recycle(v);
-  let cache_dbg = format!("{cache:?}");
-
-  for text in [&held_dbg, &cache_dbg] {
-    assert!(!text.contains("SECRET"), "leaked SECRET in {text}");
-    assert!(!text.contains("83"), "leaked byte 83 ('S') in {text}");
-  }
+  let text = format!("{cache:?}");
+  assert!(!text.contains("SECRET"), "leaked SECRET in {text}");
+  assert!(!text.contains("83"), "leaked byte 83 ('S') in {text}");
 }

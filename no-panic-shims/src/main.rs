@@ -45,8 +45,8 @@ use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
 use memslab::{
   BufLease, BufPool, ClassSpec, DEFAULT_MAX_HEAP_LEN, HeapBufPool, HeapFallback, HeapLease,
-  InFlightVec, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ResolvedConfig, ScratchGuard,
-  ScratchSlab, SizeClass, SlabLease, SlotId, VecCacheConfig,
+  LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ResolvedConfig, ScratchGuard, ScratchSlab,
+  SizeClass, SlabLease, SlotId, VecCacheConfig,
 };
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
@@ -787,38 +787,6 @@ shims! {
     let cached = cache.stats().cached();
     drop(cache);
     cached
-  }
-
-  /// `InFlightVec::new`.
-  fn shim_in_flight_new(vec: Vec<u8>) -> InFlightVec {
-    InFlightVec::new(vec)
-  }
-
-  /// `InFlightVec::as_ptr`: its address.
-  fn shim_in_flight_as_ptr(held: &InFlightVec) -> usize {
-    held.as_ptr().addr()
-  }
-
-  /// `InFlightVec::len`.
-  fn shim_in_flight_len(held: &InFlightVec) -> usize {
-    held.len()
-  }
-
-  /// `InFlightVec::is_empty`.
-  fn shim_in_flight_is_empty(held: &InFlightVec) -> bool {
-    held.is_empty()
-  }
-
-  /// `InFlightVec::complete`.
-  fn shim_in_flight_complete(held: InFlightVec) -> Vec<u8> {
-    held.complete()
-  }
-
-  /// `InFlightVec` drop (called with an empty `Vec` so nothing leaks).
-  fn shim_in_flight_drop(held: InFlightVec) -> usize {
-    let len = held.len();
-    drop(held);
-    len
   }
 }
 
@@ -1584,9 +1552,8 @@ fn call_every_scratch_shim(wrong: &mut Vec<String>) -> usize {
   calls
 }
 
-/// Calls every `LocalVecCache` and `InFlightVec` shim across valid/invalid
-/// configs, cache hits/misses, all four `Recycled` outcomes, and empty-`Vec`
-/// in-flight operations. Returns the number of calls.
+/// Calls every `LocalVecCache` shim across valid/invalid configs, cache
+/// hits/misses and all four `Recycled` outcomes. Returns the number of calls.
 fn call_every_vec_cache_shim(wrong: &mut Vec<String>) -> usize {
   let mut calls = 0_usize;
   let mut expect = |shim: &str, holds: bool| {
@@ -1675,32 +1642,6 @@ fn call_every_vec_cache_shim(wrong: &mut Vec<String>) -> usize {
       shim_vec_cache_drop(black_box(cache)) == 2,
     );
   }
-
-  let empty: Vec<u8> = Vec::new();
-  let empty_ptr = empty.as_ptr().addr();
-  let held = shim_in_flight_new(black_box(empty));
-  expect(
-    "shim_in_flight_as_ptr",
-    shim_in_flight_as_ptr(black_box(&held)) == empty_ptr,
-  );
-  expect(
-    "shim_in_flight_len",
-    shim_in_flight_len(black_box(&held)) == 0,
-  );
-  expect(
-    "shim_in_flight_is_empty",
-    shim_in_flight_is_empty(black_box(&held)),
-  );
-  let recovered = shim_in_flight_complete(black_box(held));
-  expect(
-    "shim_in_flight_complete",
-    recovered.is_empty() && recovered.as_ptr().addr() == empty_ptr,
-  );
-  let held_drop = shim_in_flight_new(black_box(recovered));
-  expect(
-    "shim_in_flight_drop",
-    shim_in_flight_drop(black_box(held_drop)) == 0,
-  );
 
   calls
 }

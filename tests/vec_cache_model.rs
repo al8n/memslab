@@ -1,4 +1,4 @@
-//! Property tests for [`LocalVecCache`] and [`InFlightVec`] against
+//! Property tests for [`LocalVecCache`] against
 //! [`vec_cache_model::VecCacheModel`].
 #![cfg(any(feature = "std", feature = "alloc"))]
 
@@ -15,8 +15,6 @@ fn op_strategy() -> impl Strategy<Value = VecCacheOp> {
     3 => (any::<usize>(), 0_usize..=512, any::<u8>()).prop_map(|(index, len, byte)| VecCacheOp::WriteSpare { index, len, byte }),
     1 => (any::<usize>(), 1_usize..=512).prop_map(|(index, extra)| VecCacheOp::Grow { index, extra }),
     1 => any::<usize>().prop_map(|index| VecCacheOp::ShrinkToFit { index }),
-    2 => any::<usize>().prop_map(|index| VecCacheOp::Hold { index }),
-    2 => any::<usize>().prop_map(|index| VecCacheOp::Complete { index }),
     3 => any::<usize>().prop_map(|index| VecCacheOp::Recycle { index }),
     2 => (0_usize..=1024, 0_usize..=128, any::<u8>()).prop_map(|(capacity, len, byte)| VecCacheOp::RecycleForeign { capacity, len, byte }),
   ]
@@ -41,6 +39,5 @@ proptest! {
         .apply(op)
         .map_err(|why| TestCaseError::fail(format!("step {step}: {why}")))?;
     }
-    model.finish().map_err(TestCaseError::fail)?;
   }
 }

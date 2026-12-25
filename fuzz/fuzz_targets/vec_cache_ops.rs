@@ -1,5 +1,5 @@
-//! [`LocalVecCache`] and [`InFlightVec`] against the model of
-//! `tests/support/vec_cache_model.rs`, over scripts libFuzzer writes.
+//! [`LocalVecCache`] against the model of `tests/support/vec_cache_model.rs`,
+//! over scripts libFuzzer writes.
 //!
 //! Byte 0 sets the config:
 //! - `(flags & 0b111) + 1`: `count` in `1..=8`;
@@ -10,18 +10,14 @@
 //! Every 3 bytes after it are one operation, `[opcode, arg_lo, arg_hi]` with
 //! `arg = u16::from_le_bytes([arg_lo, arg_hi])`:
 //!
-//! | `opcode % 8` | Operation |
+//! | `opcode % 6` | Operation |
 //! |---|---|
 //! | 0 | `take()` |
 //! | 1 | write `arg % (2 * cap)` bytes within spare |
 //! | 2 | grow a live `Vec` by `(arg % 512) + 1` bytes |
 //! | 3 | clear and `shrink_to_fit()` a live `Vec` |
-//! | 4 | wrap a live `Vec` in `InFlightVec` |
-//! | 5 | complete an `InFlightVec` |
-//! | 6 | recycle a live `Vec` |
-//! | 7 | build and recycle a foreign `Vec` of capacity `arg % (3 * cap)` |
-//!
-//! Every held `InFlightVec` is completed before the input ends.
+//! | 4 | recycle a live `Vec` |
+//! | 5 | build and recycle a foreign `Vec` of capacity `arg % (3 * cap)` |
 #![no_main]
 
 #[path = "../../tests/support/vec_cache_model.rs"]
@@ -55,7 +51,7 @@ fuzz_target!(|input: &[u8]| {
   for op in script.chunks_exact(3) {
     let arg = usize::from(u16::from_le_bytes([op[1], op[2]]));
     let idx = usize::from(op[0] >> 3);
-    let step = match op[0] % 8 {
+    let step = match op[0] % 6 {
       0 => VecCacheOp::Take,
       1 => VecCacheOp::WriteSpare {
         index: idx,
@@ -67,9 +63,7 @@ fuzz_target!(|input: &[u8]| {
         extra: (arg % 512) + 1,
       },
       3 => VecCacheOp::ShrinkToFit { index: idx },
-      4 => VecCacheOp::Hold { index: idx },
-      5 => VecCacheOp::Complete { index: idx },
-      6 => VecCacheOp::Recycle { index: idx },
+      4 => VecCacheOp::Recycle { index: idx },
       _ => VecCacheOp::RecycleForeign {
         capacity: arg % (capacity * 3 + 1),
         len: usize::from(op[2]),
@@ -78,5 +72,4 @@ fuzz_target!(|input: &[u8]| {
     };
     model.apply(&step).expect("vec_cache model agrees");
   }
-  model.finish().expect("vec_cache model agrees at finish");
 });

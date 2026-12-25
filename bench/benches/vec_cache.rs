@@ -4,7 +4,7 @@
 use std::{collections::VecDeque, hint::black_box};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use memslab::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig};
+use memslab::{LocalVecCache, Recycled, VecCacheConfig};
 
 const KIB: [u8; 1024] = [0x5A; 1024];
 const CAPS: [usize; 2] = [16_384, 81_945];
@@ -52,21 +52,21 @@ fn bench_vec_cache(c: &mut Criterion) {
   let mut two_in_flight = c.benchmark_group("vec_cache/two_in_flight");
   for cap in CAPS {
     let cache = LocalVecCache::new(VecCacheConfig::new(4, cap)).expect("cache builds");
-    let mut queue: VecDeque<InFlightVec> = VecDeque::with_capacity(4);
+    let mut queue: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
     two_in_flight.bench_with_input(BenchmarkId::from_parameter(cap), &cap, |b, _| {
       b.iter(|| {
         let mut v = cache.take().expect("cache non-empty with 2 in flight");
         v.reserve(2048);
         v.extend(std::iter::repeat_n(0x5A, 2048));
-        queue.push_back(InFlightVec::new(v));
+        queue.push_back(v);
         while queue.len() > 2 {
-          let done = queue.pop_front().expect("queue non-empty").complete();
+          let done = queue.pop_front().expect("queue non-empty");
           assert_eq!(cache.recycle(done), Recycled::Cached);
         }
       });
     });
-    while let Some(held) = queue.pop_front() {
-      assert_eq!(cache.recycle(held.complete()), Recycled::Cached);
+    while let Some(done) = queue.pop_front() {
+      assert_eq!(cache.recycle(done), Recycled::Cached);
     }
   }
   two_in_flight.finish();

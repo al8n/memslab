@@ -109,7 +109,7 @@ pub use slab::{ClassStats, LocalSlabPool, SlabLease, Trimmed};
 pub use traits::{BufLease, BufPool};
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
-pub use vec_cache::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig, VecCacheStats};
+pub use vec_cache::{LocalVecCache, Recycled, VecCacheConfig, VecCacheStats};
 
 #[cfg(test)]
 mod tests;
