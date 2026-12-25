@@ -1,6 +1,5 @@
-//! [`LocalVecCache`] and [`InFlightVec`]: a fixed-budget, thread-local LIFO
-//! cache of `Vec<u8>`s and its in-flight leak-on-drop holder, written in safe
-//! code.
+//! [`LocalVecCache`]: a fixed-budget, thread-local LIFO cache of `Vec<u8>`s,
+//! written in safe code.
 //!
 //! # Static allocation
 //!
@@ -35,11 +34,7 @@
 //! `Vec<u8>`. Statistics are counted only in cold helpers on misses and
 //! refusals; the hot hit and cache paths update no counter.
 
-use core::{
-  cell::Cell,
-  fmt,
-  mem::{self, ManuallyDrop},
-};
+use core::{cell::Cell, fmt, mem};
 use std::vec::Vec;
 
 use zeroize::Zeroize;
@@ -96,8 +91,7 @@ impl VecCacheConfig {
   /// the way in, or was never handed out.
   ///
   /// The wipe reaches only what comes back. It does not cover a block that a
-  /// growing `Vec` left behind, a `Vec` that is dropped instead of recycled, or
-  /// one that an [`InFlightVec`] leaked.
+  /// growing `Vec` left behind, or a `Vec` that is dropped instead of recycled.
   #[inline]
   #[must_use]
   pub const fn with_zeroize_on_return(self, on: bool) -> Self {
@@ -382,74 +376,6 @@ impl fmt::Debug for LocalVecCache {
       .field("config", &self.config)
       .field("accept_max", &self.accept_max)
       .field("stats", &self.stats())
-      .finish()
-  }
-}
-
-/// An in-flight holder for a `Vec<u8>` whose buffer is being read by an
-/// asynchronous operation (such as an `io_uring` `SEND` or `SEND_ZC`).
-///
-/// While held, nothing reaches the inner `Vec<u8>` mutably, so its block is
-/// never reallocated, written, or freed. Dropping an `InFlightVec` leaks its
-/// allocation so a still-reading operation cannot observe a freed block.
-///
-/// # Teardown contract
-///
-/// On connection teardown with a send in flight, cancel the operation, reap
-/// its final completion (including any `SEND_ZC` notification), and only then
-/// call [`complete`](Self::complete) to recover and recycle the `Vec<u8>`.
-/// Every dropped `InFlightVec` loses one `Vec` from a fixed-count cache for
-/// good; dropping is the last resort when the ring itself is being torn down.
-///
-/// Calling [`complete`](Self::complete) is safe because `memslab`'s soundness
-/// never depends on when it runs: the submitter's own `unsafe` submission
-/// carries the proof that the block outlives every operation referencing it,
-/// and keeps this holder private to that code.
-#[must_use = "dropping an InFlightVec leaks its buffer"]
-pub struct InFlightVec {
-  vec: ManuallyDrop<Vec<u8>>,
-}
-
-impl InFlightVec {
-  /// Wraps `vec` in an in-flight holder without copying or reallocating.
-  #[inline]
-  pub fn new(vec: Vec<u8>) -> Self {
-    Self {
-      vec: ManuallyDrop::new(vec),
-    }
-  }
-
-  /// Pointer to the start of the `Vec`'s allocation, unchanged until
-  /// [`complete`](Self::complete).
-  #[inline]
-  pub fn as_ptr(&self) -> *const u8 {
-    self.vec.as_ptr()
-  }
-
-  /// Initialized byte length of the held `Vec`.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.vec.len()
-  }
-
-  /// Whether the held `Vec` has length `0`.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.vec.is_empty()
-  }
-
-  /// Unwraps the original `Vec<u8>` (same pointer, length, and capacity).
-  #[inline]
-  pub fn complete(self) -> Vec<u8> {
-    ManuallyDrop::into_inner(self.vec)
-  }
-}
-
-impl fmt::Debug for InFlightVec {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("InFlightVec")
-      .field("len", &self.vec.len())
-      .field("capacity", &self.vec.capacity())
       .finish()
   }
 }

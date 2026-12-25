@@ -13,8 +13,7 @@ mod counting;
 
 use counting::{Counting, Counts, measure};
 use memslab::{
-  HeapBufPool, InFlightVec, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ScratchSlab,
-  VecCacheConfig,
+  HeapBufPool, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ScratchSlab, VecCacheConfig,
 };
 use memslab_bench::{
   BenchPool, Dir, HeapSubject, RX_LEN, RetainedBufs, SlabSubject, small_post, snapshot,
@@ -120,15 +119,13 @@ fn main() {
   {
     let mut v = vec_cache.take().expect("vec available");
     v.extend_from_slice(&[0x5A; 1024]);
-    let held = InFlightVec::new(v);
-    assert_eq!(vec_cache.recycle(held.complete()), Recycled::Cached);
+    assert_eq!(vec_cache.recycle(v), Recycled::Cached);
   }
   let ((), cache_counts) = measure(|| {
     for _ in 0..TIMES {
       let mut v = vec_cache.take().expect("vec available");
       v.extend_from_slice(&[0x5A; 1024]);
-      let held = InFlightVec::new(v);
-      assert_eq!(vec_cache.recycle(held.complete()), Recycled::Cached);
+      assert_eq!(vec_cache.recycle(v), Recycled::Cached);
     }
   });
   let cache_allocs = cache_counts.allocs as f64 / TIMES as f64;

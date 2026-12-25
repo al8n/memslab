@@ -1,7 +1,7 @@
-//! Reference model for [`LocalVecCache`] and [`InFlightVec`], shared by
-//! `tests/vec_cache_model.rs` and `fuzz/fuzz_targets/vec_cache_ops.rs`.
+//! Reference model for [`LocalVecCache`], shared by `tests/vec_cache_model.rs`
+//! and `fuzz/fuzz_targets/vec_cache_ops.rs`.
 
-use memslab::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig};
+use memslab::{LocalVecCache, Recycled, VecCacheConfig};
 
 /// One operation against a [`LocalVecCache`] and its model.
 #[derive(Clone, Debug)]
@@ -14,10 +14,6 @@ pub enum VecCacheOp {
   Grow { index: usize, extra: usize },
   /// Clear and `shrink_to_fit()` live `Vec` `index`.
   ShrinkToFit { index: usize },
-  /// Wrap live `Vec` `index` into an [`InFlightVec`].
-  Hold { index: usize },
-  /// Complete in-flight holder `index` back into a live `Vec`.
-  Complete { index: usize },
   /// Recycle live `Vec` `index` back into the cache.
   Recycle { index: usize },
   /// Build a foreign `Vec` with `capacity`, fill `len` bytes, and recycle it.
@@ -28,14 +24,6 @@ pub enum VecCacheOp {
   },
 }
 
-struct HeldMeta {
-  holder: InFlightVec,
-  ptr: usize,
-  len: usize,
-  cap: usize,
-  bytes: Vec<u8>,
-}
-
 /// Runs a [`LocalVecCache`] in lockstep with a LIFO stack of block addresses
 /// and refusal counters.
 pub struct VecCacheModel {
@@ -44,7 +32,6 @@ pub struct VecCacheModel {
   accept_max: usize,
   stack_addrs: Vec<usize>,
   live: Vec<Vec<u8>>,
-  held: Vec<HeldMeta>,
   misses: u64,
   full: u64,
   undersized: u64,
@@ -77,7 +64,6 @@ impl VecCacheModel {
       accept_max,
       stack_addrs,
       live: Vec::new(),
-      held: Vec::new(),
       misses: 0,
       full: 0,
       undersized: 0,
@@ -92,23 +78,12 @@ impl VecCacheModel {
       VecCacheOp::WriteSpare { index, len, byte } => self.run_write_spare(index, len, byte)?,
       VecCacheOp::Grow { index, extra } => self.run_grow(index, extra),
       VecCacheOp::ShrinkToFit { index } => self.run_shrink(index),
-      VecCacheOp::Hold { index } => self.run_hold(index)?,
-      VecCacheOp::Complete { index } => self.run_complete(index)?,
       VecCacheOp::Recycle { index } => self.run_recycle(index)?,
       VecCacheOp::RecycleForeign {
         capacity,
         len,
         byte,
       } => self.run_recycle_foreign(capacity, len, byte)?,
-    }
-    self.check_stats()
-  }
-
-  /// Completes every remaining [`InFlightVec`] (so miri and LSan see zero leaks)
-  /// and verifies stats.
-  pub fn finish(mut self) -> Result<(), String> {
-    while !self.held.is_empty() {
-      self.run_complete(0)?;
     }
     self.check_stats()
   }
@@ -211,48 +186,6 @@ impl VecCacheModel {
     let v = &mut self.live[idx];
     v.clear();
     v.shrink_to_fit();
-  }
-
-  fn run_hold(&mut self, index: usize) -> Result<(), String> {
-    if self.live.is_empty() {
-      return Ok(());
-    }
-    let idx = index % self.live.len();
-    let v = self.live.remove(idx);
-    let ptr = v.as_ptr().addr();
-    let len = v.len();
-    let cap = v.capacity();
-    let bytes = v.clone();
-    let holder = InFlightVec::new(v);
-    if holder.as_ptr().addr() != ptr || holder.len() != len || holder.is_empty() != (len == 0) {
-      return Err("InFlightVec::new changed ptr/len/is_empty".into());
-    }
-    self.held.push(HeldMeta {
-      holder,
-      ptr,
-      len,
-      cap,
-      bytes,
-    });
-    Ok(())
-  }
-
-  fn run_complete(&mut self, index: usize) -> Result<(), String> {
-    if self.held.is_empty() {
-      return Ok(());
-    }
-    let idx = index % self.held.len();
-    let meta = self.held.remove(idx);
-    let v = meta.holder.complete();
-    if v.as_ptr().addr() != meta.ptr
-      || v.len() != meta.len
-      || v.capacity() != meta.cap
-      || v != meta.bytes
-    {
-      return Err("InFlightVec::complete altered the Vec".into());
-    }
-    self.live.push(v);
-    Ok(())
   }
 
   fn recycle_checked(&mut self, v: Vec<u8>) -> Result<(), String> {

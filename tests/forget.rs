@@ -5,7 +5,7 @@
 
 use std::{mem, ptr, slice};
 
-use memslab::{InFlightVec, LocalSlabPool, LocalVecCache, PoolConfig, VecCacheConfig};
+use memslab::{LocalSlabPool, PoolConfig};
 
 /// A forgotten lease's `Rc` keeps `PoolInner` and its arenas allocated
 /// (§3.6), so its slot stays readable and writable after every pool handle
@@ -33,22 +33,4 @@ fn leak_forgotten_lease_keeps_its_arena() {
   // SAFETY: as above, and the line above initialized those bytes.
   let read = unsafe { slice::from_raw_parts(start, 64) };
   assert!(read.iter().all(|&byte| byte == 0x77));
-}
-
-/// A dropped [`InFlightVec`] leaks its block rather than freeing it, so a
-/// read through the saved pointer stays valid (read-only per `Vec::as_ptr`).
-#[test]
-fn leak_dropped_in_flight_vec_keeps_its_block() {
-  let cache = LocalVecCache::new(VecCacheConfig::new(1, 64)).expect("cache builds");
-  let mut v = cache.take().expect("slot available");
-  let bytes: Vec<u8> = (0_u8..32).collect();
-  v.extend_from_slice(&bytes);
-  let held = InFlightVec::new(v);
-  let ptr = held.as_ptr();
-  let len = held.len();
-  drop(held);
-  // SAFETY: dropping `InFlightVec` leaks the `Vec`'s block, and `[ptr, ptr +
-  // len)` is initialized to `bytes`; read-only per `Vec::as_ptr`.
-  let read = unsafe { slice::from_raw_parts(ptr, len) };
-  assert_eq!(read, &bytes[..]);
 }

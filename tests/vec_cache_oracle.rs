@@ -1,6 +1,6 @@
-//! The allocation oracle for [`LocalVecCache`] and [`InFlightVec`]: startup
-//! allocation counts, failed construction cleanup, zero-alloc steady state,
-//! refusal frees, wipe probes, and V8's two-in-flight recycle gate.
+//! The allocation oracle for [`LocalVecCache`]: startup allocation counts,
+//! failed construction cleanup, zero-alloc steady state, refusal frees, wipe
+//! probes, and V8's two-in-flight recycle gate.
 #![cfg(any(feature = "std", feature = "alloc"))]
 
 #[allow(dead_code)]
@@ -10,7 +10,7 @@ mod counting;
 use std::{collections::VecDeque, mem};
 
 use counting::{Counting, Counts, measure};
-use memslab::{InFlightVec, LocalVecCache, Recycled, VecCacheConfig, VecCacheError};
+use memslab::{LocalVecCache, Recycled, VecCacheConfig, VecCacheError};
 
 #[global_allocator]
 static A: Counting = Counting;
@@ -85,10 +85,8 @@ fn take_and_caching_recycle_never_allocate() {
       assert!(cache.take().is_none());
       a.extend_from_slice(SECRET);
       b.extend_from_slice(SECRET);
-      let ha = InFlightVec::new(a);
-      let hb = InFlightVec::new(b);
-      assert_eq!(cache.recycle(ha.complete()), Recycled::Cached);
-      assert_eq!(cache.recycle(hb.complete()), Recycled::Cached);
+      assert_eq!(cache.recycle(a), Recycled::Cached);
+      assert_eq!(cache.recycle(b), Recycled::Cached);
       let _ = cache.config();
       let _ = cache.stats();
     });
@@ -198,21 +196,21 @@ fn no_wipe_keeps_a_cached_block_at_drop() {
 #[test]
 fn recycle_gate_two_in_flight() {
   let cache = LocalVecCache::new(VecCacheConfig::new(4, 4096)).unwrap();
-  let mut in_flight: VecDeque<InFlightVec> = VecDeque::with_capacity(4);
+  let mut in_flight: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
   let ((), counts) = measure(|| {
     for _ in 0..1000 {
       let mut v = cache.take().expect("cache never empties with 2 in flight");
       v.reserve(2048);
       v.extend(std::iter::repeat_n(0x5A, 2048));
-      in_flight.push_back(InFlightVec::new(v));
+      in_flight.push_back(v);
       while in_flight.len() > 2 {
-        let done = in_flight.pop_front().unwrap().complete();
+        let done = in_flight.pop_front().unwrap();
         assert_eq!(cache.recycle(done), Recycled::Cached);
       }
     }
   });
   assert_eq!(counts, Counts::default());
-  while let Some(held) = in_flight.pop_front() {
-    assert_eq!(cache.recycle(held.complete()), Recycled::Cached);
+  while let Some(done) = in_flight.pop_front() {
+    assert_eq!(cache.recycle(done), Recycled::Cached);
   }
 }
