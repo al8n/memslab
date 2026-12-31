@@ -309,3 +309,22 @@ fn debug_prints_no_byte() {
     assert!(!text.contains("83"), "leaked byte 83 ('S') in {text}");
   }
 }
+
+#[test]
+fn forgotten_scope_still_wipes_what_it_took() {
+  let mut slab = ScratchSlab::new(64).unwrap().with_wipe(true);
+  {
+    let mut scope = slab.scope();
+    scope.take(SECRET.len()).unwrap().copy_from_slice(SECRET);
+    mem::forget(scope);
+  }
+  assert!(slab.scope().take(64).unwrap().iter().all(|&b| b == 0));
+
+  {
+    let mut guard = slab.try_borrow().unwrap();
+    let mut scope = guard.scope();
+    scope.take(SECRET.len()).unwrap().copy_from_slice(SECRET);
+    mem::forget(scope);
+    assert!(guard.scope().take(64).unwrap().iter().all(|&b| b == 0));
+  }
+}

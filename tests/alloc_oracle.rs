@@ -294,3 +294,32 @@ fn fill_with_refuses_a_neighbour_that_starts_at_the_spare() {
   assert_eq!(filled, Err(FillError::Detached));
   assert_eq!((lease.len(), lease.spare_len()), (len, 0));
 }
+
+#[test]
+fn max_len_zero_allocates_nothing_and_refuses_nonzero() {
+  let pool = HeapBufPool::new().with_max_len(0);
+  let (lease, counts) = measure(|| pool.checkout(0).unwrap());
+  assert_eq!(counts, Counts::default());
+  assert_eq!(
+    (lease.capacity(), lease.len(), lease.spare_len()),
+    (0, 0, 0)
+  );
+
+  let (refused, counts) = measure(|| pool.checkout(1));
+  assert_eq!(counts, Counts::default());
+  match refused {
+    Err(CheckoutError::Oversize(o)) => assert_eq!((o.requested(), o.limit()), (1, 0)),
+    other => panic!("wanted Oversize(1, 0), got {other:?}"),
+  }
+
+  let (lease, counts) = measure(|| lease.relocate(0).unwrap());
+  assert_eq!(counts, Counts::default());
+  assert_eq!(lease.capacity(), 0);
+
+  let refused = lease.relocate(1).unwrap_err();
+  match refused.error() {
+    CheckoutError::Oversize(o) => assert_eq!((o.requested(), o.limit()), (1, 0)),
+    other => panic!("wanted Oversize(1, 0), got {other:?}"),
+  }
+  assert_eq!(refused.into_lease().capacity(), 0);
+}

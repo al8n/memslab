@@ -214,3 +214,44 @@ fn recycle_gate_two_in_flight() {
     assert_eq!(cache.recycle(done), Recycled::Cached);
   }
 }
+
+#[test]
+fn wipe_zeroes_undersized_and_full_refused_blocks() {
+  for zeroize in [true, false] {
+    let want = if zeroize { [0; 12] } else { *SECRET };
+    let cache =
+      LocalVecCache::new(VecCacheConfig::new(1, 64).with_zeroize_on_return(zeroize)).unwrap();
+
+    let mut small = Vec::new();
+    small.try_reserve_exact(32).unwrap();
+    small.extend_from_slice(SECRET);
+    arm();
+    assert_eq!(cache.recycle(small), Recycled::Undersized);
+    assert_eq!(probed(), want, "undersized, zeroize = {zeroize}");
+
+    let mut full = Vec::new();
+    full.try_reserve_exact(64).unwrap();
+    full.extend_from_slice(SECRET);
+    arm();
+    assert_eq!(cache.recycle(full), Recycled::Full);
+    assert_eq!(probed(), want, "full, zeroize = {zeroize}");
+  }
+}
+
+#[test]
+fn a_capacity_past_the_address_space_frees_its_stack() {
+  let (res, counts) = measure(|| LocalVecCache::new(VecCacheConfig::new(2, usize::MAX)));
+  match res {
+    Err(VecCacheError::Alloc(failed)) => assert_eq!(failed.bytes(), usize::MAX),
+    Err(other) => panic!("expected Alloc, got {other:?}"),
+    Ok(_) => panic!("expected failure, got Ok"),
+  }
+  assert_eq!(
+    counts,
+    Counts {
+      allocs: 1,
+      deallocs: 1,
+      reallocs: 0,
+    }
+  );
+}
