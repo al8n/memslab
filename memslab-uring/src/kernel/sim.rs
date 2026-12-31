@@ -1395,11 +1395,8 @@ enum State {
 impl Engine {
   /// Creates an instance as `io_uring_setup(2)` does.
   fn new(release: Release, entries: u32, params: &mut io_uring_params) -> Result<Self, Errno> {
-    let needed = IoringSetupFlags::SINGLE_ISSUER
-      | IoringSetupFlags::DEFER_TASKRUN
-      | IoringSetupFlags::TASKRUN_FLAG
-      | IoringSetupFlags::SUBMIT_ALL
-      | IoringSetupFlags::CQSIZE;
+    let needed =
+      IoringSetupFlags::SINGLE_ISSUER | IoringSetupFlags::SUBMIT_ALL | IoringSetupFlags::CQSIZE;
     let without_array = params.flags.contains(IoringSetupFlags::NO_SQARRAY);
     if params.flags.difference(IoringSetupFlags::NO_SQARRAY) != needed {
       panic!("not the flags of the ring: {:?}", params.flags);
