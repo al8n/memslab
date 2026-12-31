@@ -659,7 +659,7 @@ fn failed_and_cross_ring_sends_of_received_buffers_recycle_safely() {
     }
   ));
   assert_eq!(
-    usize::from(pool.stats(class).unwrap().free()) + ring.stats().lent as usize,
+    u32::from(pool.stats(class).unwrap().free()) + ring.stats().lent,
     4
   );
 
@@ -687,7 +687,7 @@ fn failed_and_cross_ring_sends_of_received_buffers_recycle_safely() {
     }
   ));
   assert_eq!(
-    usize::from(pool.stats(class).unwrap().free()) + ring.stats().lent as usize,
+    u32::from(pool.stats(class).unwrap().free()) + ring.stats().lent,
     4
   );
   ring.finish(SECOND).unwrap();

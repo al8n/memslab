@@ -311,6 +311,7 @@ fn debug_prints_no_byte() {
 }
 
 #[test]
+#[allow(clippy::forget_non_drop)]
 fn forgotten_scope_still_wipes_what_it_took() {
   let mut slab = ScratchSlab::new(64).unwrap().with_wipe(true);
   {

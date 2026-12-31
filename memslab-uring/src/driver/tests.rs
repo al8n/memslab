@@ -1701,20 +1701,22 @@ fn make_room_failure_preserves_queued_and_written_entries() {
 #[test]
 fn a_marked_op_on_nobufs_or_transient_error_ends_as_cancelled() {
   // Case 1: NOBUFS sitting unread in CQ when recv is cancelled.
-  let (sim, pool) = (Sim::new(Release::V6_18), pool_of(1));
-  let mut ring = ring_on(&sim, &pool);
-  let (s0, far0) = adopt(&sim, &mut ring);
-  let (s1, far1) = adopt(&sim, &mut ring);
-  ring.recv(s0, 0, 1).unwrap();
-  let op1 = ring.recv(s1, 0, 2).unwrap();
-  turn(&mut ring);
-  sim.send(&far0, b"a");
-  sim.send(&far1, b"b");
-  turn(&mut ring);
-  // op1's NOBUFS CQE is now unread in CQ; cancel before reading events.
-  assert!(ring.cancel(op1));
-  assert_eq!(events(&mut ring), ["1<a", "2!Cancelled"]);
-  assert_eq!(ring.waiting(), 0);
+  {
+    let (sim, pool) = (Sim::new(Release::V6_18), pool_of(1));
+    let mut ring = ring_on(&sim, &pool);
+    let (s0, far0) = adopt(&sim, &mut ring);
+    let (s1, far1) = adopt(&sim, &mut ring);
+    ring.recv(s0, 0, 1).unwrap();
+    let op1 = ring.recv(s1, 0, 2).unwrap();
+    turn(&mut ring);
+    sim.send(&far0, b"a");
+    sim.send(&far1, b"b");
+    turn(&mut ring);
+    // op1's NOBUFS CQE is now unread in CQ; cancel before reading events.
+    assert!(ring.cancel(op1));
+    assert_eq!(events(&mut ring), ["1<a", "2!Cancelled"]);
+    assert_eq!(ring.waiting(), 0);
+  }
 
   // Case 2: transient INTR on recv and send sitting unread in CQ when cancelled.
   let (sim, mut ring) = ring(4);
