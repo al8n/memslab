@@ -584,3 +584,268 @@ fn rings_come_and_go() {
   // Other tests of this process open and close descriptors at the same time.
   assert!(open() < 300);
 }
+
+#[test]
+fn ring_unfinished_and_rxbuf_are_neither_send_nor_sync() {
+  trait AmbiguousIfSend<A> {
+    fn check() {}
+  }
+  impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+  impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+  trait AmbiguousIfSync<A> {
+    fn check() {}
+  }
+  impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+  impl<T: ?Sized + Sync> AmbiguousIfSync<u16> for T {}
+
+  <Ring as AmbiguousIfSend<_>>::check();
+  <Ring as AmbiguousIfSync<_>>::check();
+  <Unfinished as AmbiguousIfSend<_>>::check();
+  <Unfinished as AmbiguousIfSync<_>>::check();
+  <RxBuf as AmbiguousIfSend<_>>::check();
+  <RxBuf as AmbiguousIfSync<_>>::check();
+}
+
+#[test]
+fn finish_returns_unfinished_when_time_is_zero_and_can_finish_later() {
+  let mut ring = ring(4, 2);
+  ring.turn(Wait::now()).unwrap();
+  let unfinished = ring.finish(Duration::ZERO).unwrap_err();
+  let count = unfinished.in_kernel();
+  assert!(count >= 1);
+  assert_eq!(
+    unfinished.to_string(),
+    format!("the kernel still has {count} entries of the ring")
+  );
+  let ring = unfinished.into_ring();
+  ring.finish(SECOND).unwrap();
+
+  // Dropping `Unfinished` finishes the ring within its drop patience.
+  let mut second = self::ring(4, 2);
+  second.turn(Wait::now()).unwrap();
+  let start = Instant::now();
+  let unfinished = second.finish(Duration::ZERO).unwrap_err();
+  drop(unfinished);
+  assert!(start.elapsed() < SECOND);
+}
+
+/// A failed or cancelled send of an `RxBuf` still recycles it and returns
+/// `bytes: None`. Sending an `RxBuf` received by another ring returns the slot
+/// to its own pool rather than lending it to the sending ring.
+#[test]
+fn failed_and_cross_ring_sends_of_received_buffers_recycle_safely() {
+  let pool = pool(4);
+  let class = class(&pool);
+  let config = RingConfig::new(4, 2).with_rx(2);
+  let mut ring = Ring::new(&config, &pool).unwrap();
+  let (near, mut far) = UnixStream::pair().unwrap();
+  let socket = ring.adopt(near.into()).unwrap();
+  ring.recv(socket, class, 1).unwrap();
+
+  // Cancelled before turn: `bytes: None`, slot recycled cleanly.
+  far.write_all(b"cancel-me").unwrap();
+  let Event::Received { buf, .. } = next(&mut ring) else {
+    panic!("not bytes");
+  };
+  let op = ring.send(socket, buf, 2).unwrap();
+  assert!(ring.cancel(op));
+  assert!(matches!(
+    next(&mut ring),
+    Event::Sent {
+      token: 2,
+      sent: 0,
+      failed: Some(_),
+      bytes: None,
+    }
+  ));
+  assert_eq!(
+    usize::from(pool.stats(class).unwrap().free()) + ring.stats().lent as usize,
+    4
+  );
+
+  // Failed on EPIPE (peer closed): `bytes: None`, slot recycled cleanly.
+  far.write_all(b"epipe-me").unwrap();
+  let Event::Received { buf, .. } = next(&mut ring) else {
+    panic!("not bytes");
+  };
+  drop(far);
+  assert!(matches!(
+    next(&mut ring),
+    Event::RecvEnded {
+      token: 1,
+      why: RecvEnd::Eof,
+    }
+  ));
+  ring.send(socket, buf, 3).unwrap();
+  assert!(matches!(
+    next(&mut ring),
+    Event::Sent {
+      token: 3,
+      sent: 0,
+      failed: Some(_),
+      bytes: None,
+    }
+  ));
+  assert_eq!(
+    usize::from(pool.stats(class).unwrap().free()) + ring.stats().lent as usize,
+    4
+  );
+  ring.finish(SECOND).unwrap();
+  assert_eq!(pool.stats(class).unwrap().free(), 4);
+
+  // Cross-ring send of `RxBuf`: `rings[1]` has room for a 2nd lent buffer (`rx = 2`,
+  // pool of 1 slot), so only the ring-id check prevents cross-lending `pools[0]`'s slot
+  // into `rings[1]`'s buffer ring.
+  let pools = [self::pool(3), self::pool(1)];
+  let mut rings =
+    [0, 1].map(|which| Ring::new(&RingConfig::new(4, 2).with_rx(2), &pools[which]).unwrap());
+  let (near0, mut far0) = UnixStream::pair().unwrap();
+  let s0 = rings[0].adopt(near0.into()).unwrap();
+  rings[0].recv(s0, self::class(&pools[0]), 1).unwrap();
+  far0.write_all(b"from0").unwrap();
+  let Event::Received { buf, .. } = next(&mut rings[0]) else {
+    panic!("not bytes");
+  };
+  let (near1, mut far1) = UnixStream::pair().unwrap();
+  let s1 = rings[1].adopt(near1.into()).unwrap();
+  rings[1].turn(Wait::now()).unwrap();
+  let free0_before = pools[0].stats(self::class(&pools[0])).unwrap().free();
+  let lent1_before = rings[1].stats().lent;
+  rings[1].send(s1, buf, 2).unwrap();
+  assert!(matches!(
+    next(&mut rings[1]),
+    Event::Sent {
+      token: 2,
+      sent: 5,
+      failed: None,
+      bytes: None,
+    }
+  ));
+  let mut got = [0; 5];
+  far1.read_exact(&mut got).unwrap();
+  assert_eq!(&got, b"from0");
+  assert_eq!(
+    pools[0].stats(self::class(&pools[0])).unwrap().free(),
+    free0_before + 1
+  );
+  assert_eq!(rings[1].stats().lent, lent1_before);
+  for ring in rings {
+    ring.finish(SECOND).unwrap();
+  }
+}
+
+/// One `Ring` receiving concurrently into two different size classes of its pool.
+#[test]
+fn ring_receives_into_multiple_size_classes() {
+  let classes = [ClassSpec::new(4096, 2), ClassSpec::new(16_384, 2)];
+  let pool = LocalSlabPool::new(PoolConfig::new().with_classes(&classes)).unwrap();
+  let (c0, c1) = (
+    pool.classes().next().unwrap().0,
+    pool.classes().nth(1).unwrap().0,
+  );
+  let mut ring = Ring::new(&RingConfig::new(8, 4).with_rx(2), &pool).unwrap();
+  let (near0, mut far0) = UnixStream::pair().unwrap();
+  let (near1, mut far1) = UnixStream::pair().unwrap();
+  let s0 = ring.adopt(near0.into()).unwrap();
+  let s1 = ring.adopt(near1.into()).unwrap();
+  ring.recv(s0, c0, 1).unwrap();
+  ring.recv(s1, c1, 2).unwrap();
+
+  let big = vec![0x5A; 10_000];
+  far0.write_all(b"small").unwrap();
+  far1.write_all(&big).unwrap();
+  let (mut got0, mut got1) = (Vec::new(), Vec::new());
+  let mut big_cap = 0;
+  while got0.len() < 5 || got1.len() < big.len() {
+    match next(&mut ring) {
+      Event::Received { token: 1, buf } => {
+        got0.extend_from_slice(buf.data());
+        let lease = buf.into_lease();
+        assert_eq!(lease.capacity(), 4096);
+      }
+      Event::Received { token: 2, buf } => {
+        got1.extend_from_slice(buf.data());
+        let lease = buf.into_lease();
+        big_cap = lease.capacity();
+      }
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert_eq!(got0, b"small");
+  assert_eq!(got1, big);
+  assert_eq!(big_cap, 16_384);
+  ring.finish(SECOND).unwrap();
+  assert_eq!(
+    (
+      pool.stats(c0).unwrap().free(),
+      pool.stats(c1).unwrap().free()
+    ),
+    (2, 2)
+  );
+}
+
+/// IPv6 `connect` and `accept` end-to-end on the real kernel (skipped on minimal
+/// kernels built without `CONFIG_IPV6`).
+#[test]
+fn ipv6_connect_and_accept_round_trip() {
+  use core::net::Ipv6Addr;
+
+  let Ok(listener) = TcpListener::bind("[::1]:0") else {
+    return;
+  };
+  let address = listener.local_addr().unwrap();
+  let pool = pool(4);
+  let class = class(&pool);
+  let mut ring = Ring::new(&RingConfig::new(8, 4).with_rx(2), &pool).unwrap();
+  let listener = ring.adopt(listener.into()).unwrap();
+  ring.accept(listener, 1).unwrap();
+
+  let flags = SocketFlags::CLOEXEC;
+  let client_fd = socket_with(AddressFamily::INET6, SocketType::STREAM, flags, None).unwrap();
+  let client = ring.adopt(client_fd).unwrap();
+  ring.connect(client, address, 2).unwrap();
+
+  let mut server = None;
+  let mut connected = false;
+  while server.is_none() || !connected {
+    match next(&mut ring) {
+      Event::Accepted { token: 1, result } => {
+        let (sock, peer) = result.unwrap();
+        let Some(SocketAddr::V6(peer)) = peer else {
+          panic!("expected IPv6 peer address, got {peer:?}");
+        };
+        assert_eq!(*peer.ip(), Ipv6Addr::LOCALHOST);
+        assert_ne!(peer.port(), 0);
+        server = Some(sock);
+      }
+      Event::Connected {
+        token: 2,
+        result: Ok(()),
+      } => connected = true,
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  let server = server.unwrap();
+  ring.recv(server, class, 3).unwrap();
+  ring.send(client, b"ipv6-ok".to_vec(), 4).unwrap();
+
+  let mut got = Vec::new();
+  let mut sent_done = false;
+  while got.len() < 7 || !sent_done {
+    match next(&mut ring) {
+      Event::Received { token: 3, buf } => {
+        got.extend_from_slice(buf.data());
+        ring.recycle(buf);
+      }
+      Event::Sent {
+        token: 4,
+        sent: 7,
+        failed: None,
+        ..
+      } => sent_done = true,
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert_eq!(got, b"ipv6-ok");
+  ring.finish(SECOND).unwrap();
+}
