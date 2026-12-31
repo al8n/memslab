@@ -1396,7 +1396,7 @@ impl Engine {
   /// Creates an instance as `io_uring_setup(2)` does.
   fn new(release: Release, entries: u32, params: &mut io_uring_params) -> Result<Self, Errno> {
     let needed = IoringSetupFlags::SINGLE_ISSUER
-      | IoringSetupFlags::DEFER_TASKRUN
+      | IoringSetupFlags::COOP_TASKRUN
       | IoringSetupFlags::TASKRUN_FLAG
       | IoringSetupFlags::SUBMIT_ALL
       | IoringSetupFlags::CQSIZE;

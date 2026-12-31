@@ -31,12 +31,12 @@ use crate::{
 
 /// What every instance is created with.
 ///
-/// The kernel does all of the ring's work inside the ring's own system calls
-/// (`DEFER_TASKRUN`, which `SINGLE_ISSUER` allows), and says when there is some
-/// (`TASKRUN_FLAG`). An entry that it refuses does not hold up the ones behind it
-/// (`SUBMIT_ALL`).
+/// The kernel runs the ring's work cooperatively at syscall boundaries without
+/// cross-CPU interrupts (`COOP_TASKRUN`, with `SINGLE_ISSUER`), and says when
+/// there is some (`TASKRUN_FLAG`). An entry that it refuses does not hold up
+/// the ones behind it (`SUBMIT_ALL`).
 const FLAGS: IoringSetupFlags = IoringSetupFlags::SINGLE_ISSUER
-  .union(IoringSetupFlags::DEFER_TASKRUN)
+  .union(IoringSetupFlags::COOP_TASKRUN)
   .union(IoringSetupFlags::TASKRUN_FLAG)
   .union(IoringSetupFlags::SUBMIT_ALL)
   .union(IoringSetupFlags::CQSIZE);
