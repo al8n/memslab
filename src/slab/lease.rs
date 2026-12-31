@@ -605,26 +605,21 @@ impl SlabLease {
   /// [`LeaseError::Underflow`] when `n` is above [`len`](Self::len).
   #[inline]
   pub fn consume(&mut self, n: usize) -> Result<(), LeaseError> {
-    let len = self.end.saturating_sub(self.head);
-    // The conversion refuses, never truncates, so a length above `u32::MAX`
-    // is refused whole.
-    let Some(count) = u32::try_from(n).ok().filter(|&count| count <= len) else {
-      return Err(LeaseError::Underflow(Underflow::new(n, widen(len))));
-    };
-    if count == len {
+    let head = self.head;
+    let len = self.end.saturating_sub(head);
+    let len_usize = widen(len);
+    if n > len_usize {
+      return Err(LeaseError::Underflow(Underflow::new(n, len_usize)));
+    }
+    if n == len_usize {
       self.head = 0;
       self.end = 0;
-      return Ok(());
+    } else {
+      // `n < len <= end - head <= u32::MAX`, so `n as u32` cannot truncate and
+      // `head + n < end` cannot overflow.
+      self.head = head.wrapping_add(n as u32);
     }
-    // `count < len == end - head`, so `head + count < end`, which cannot
-    // overflow.
-    match self.head.checked_add(count) {
-      Some(head) => {
-        self.head = head;
-        Ok(())
-      }
-      None => Err(LeaseError::Underflow(Underflow::new(n, widen(len)))),
-    }
+    Ok(())
   }
 
   /// Moves the data to the start of the buffer, so the consumed prefix
