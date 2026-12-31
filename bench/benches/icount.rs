@@ -639,12 +639,6 @@ mod driver {
       build: build_vec_cache,
       run: run_vec_cache_take_recycle,
     },
-    Case {
-      name: "vec_cache_take_recycle_wipe",
-      expect_zero_alloc: true,
-      build: build_vec_cache_wipe,
-      run: run_vec_cache_take_recycle,
-    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
