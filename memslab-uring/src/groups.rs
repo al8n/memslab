@@ -308,7 +308,6 @@ impl Groups {
       && let Some(group) = self.groups.get_mut(class.index())
     {
       drop(group.lend(lease));
-      self.sync_needs_fill(class.index() as u8);
     }
   }
 
