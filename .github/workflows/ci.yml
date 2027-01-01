@@ -2,10 +2,10 @@
 # `.github/workflows/ci.yml` lines 1-46 at `e793502` (main; identical at
 # `8e9275f`). memslab dropped the `**.md` and `**.txt` path ignores: the README
 # is the crate's documentation and holds its doctest, and the unsafe allowlist
-# is a `.txt`. The jobs below are memslab's own,
-# shaped on memspan's: `rustfmt` is copied; `clippy`, `build` and `test` install
-# cargo-hack through taiki-e/install-action, cache on `Cargo.toml` (the crate
-# commits no `Cargo.lock`), and `test` checks each run with `ci/require_tests.sh`.
+# is a `.txt`. The jobs below are memslab's own: `checks` packs the fast Linux
+# gates (unsafe-check, rustfmt, bare-metal, MSRV, docs, package), and `host`
+# runs clippy and all feature-tier tests on each host OS using
+# `ci/require_tests.sh`.
 name: CI
 
 on:
@@ -23,7 +23,7 @@ on:
       - 'LICENSE-*'
   workflow_dispatch:
   schedule:
-    - cron: "0 1 1 * *"
+    - cron: "0 5 13 * *"
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,232 +48,59 @@ concurrency:
   cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 jobs:
-  # Check formatting (platform-independent, one OS is enough)
-  rustfmt:
-    name: rustfmt
+  # Fast Linux checks packed into one job with distinct steps:
+  # - `unsafe-check`: module allowlist, root lints and fuzz rule (compiles nothing)
+  # - `rustfmt`: formatting across every workspace member
+  # - `bare-metal`: `no_std` and `alloc` tiers on 32-bit Cortex-M targets
+  # - `msrv`: library builds on `rust-version` from `Cargo.toml`
+  # - `docs`: stable rustdoc and nightly `--cfg docsrs` rustdoc with `-Dwarnings`
+  # - `package`: `cargo package --list` and `cargo publish --dry-run`
+  checks:
+    name: checks
     runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-    - name: Install Rust
-      run: rustup update stable && rustup default stable && rustup component add rustfmt
-    - name: Check formatting
-      run: cargo fmt --all -- --check
-
-  # Lints every feature combination, tests and all. `--all-targets` is
-  # load-bearing: without it the matrix lints the library only. `-D warnings` is
-  # repeated at the call site, so the gate's intent is legible where the gate is.
-  clippy:
-    name: clippy
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v7
-    - name: Cache cargo build and registry
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-clippy-${{ hashFiles('**/Cargo.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-clippy-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
-    - uses: taiki-e/install-action@v2
-      with:
-        tool: cargo-hack
-    - name: Apply clippy lints
-      run: cargo hack clippy --feature-powerset --no-deps --all-targets -- -D warnings
-    # `--all-targets` selects only `test = true` targets, which leaves out
-    # the forget binary.
-    - name: Apply clippy lints to the forget binary
-      run: cargo clippy --all-features --no-deps --test forget -- -D warnings
-
-  # Builds the library in every feature combination: `std` and `alloc` are
-  # independent tiers, so the powerset reaches `alloc` without `std`.
-  build:
-    name: build
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v7
-    - name: Cache cargo build and registry
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-build-${{ hashFiles('**/Cargo.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-build-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - uses: taiki-e/install-action@v2
-      with:
-        tool: cargo-hack
-    - name: Run build
-      run: cargo hack build --feature-powerset
-
-  # One run per tier. Each log goes through `ci/require_tests.sh`, which fails a
-  # test binary that ran no test: a run over zero tests exits 0, and a suite
-  # whose cfg left it empty would otherwise pass over nothing.
-  test:
-    name: test
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v7
-    - name: Cache cargo build and registry
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-test-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: tests, core
-      shell: bash
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --no-default-features --lib 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-    - name: tests, alloc
-      shell: bash
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --no-default-features --features alloc --tests 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-    - name: tests, std
-      shell: bash
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --tests 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-    - name: tests, all
-      shell: bash
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --all-features --tests 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-    # The leak paths leak by design (`tests/forget.rs`, `test = false`, and
-    # the arena's leak branch under `memslab_leak_tests`), so they run here,
-    # in a step of their own.
-    - name: tests, the leak paths
-      shell: bash
-      env:
-        RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --all-features --lib --test forget -- leak_ 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-    - name: doctests
-      shell: bash
-      run: |
-        set -euo pipefail
-        log="$(mktemp)"
-        cargo test --all-features --doc 2>&1 | tee "$log"
-        bash ci/require_tests.sh "$log"
-
-  # The `std` and `alloc` tiers must build where there is no operating system.
-  # Both targets are 32-bit, and thumbv6m has no atomic compare-and-swap, so a
-  # tier that leaned on either would fail here first.
-  bare-metal:
-    name: bare-metal-${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - thumbv6m-none-eabi
-          - thumbv7em-none-eabihf
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add ${{ matrix.target }}
-      - name: cargo build --lib --no-default-features --target ${{ matrix.target }}
-        run: cargo build --lib --no-default-features --target ${{ matrix.target }}
-      - name: cargo build --lib --no-default-features --features alloc --target ${{ matrix.target }}
-        run: cargo build --lib --no-default-features --features alloc --target ${{ matrix.target }}
-
-  # The oldest toolchain the crate promises, `rust-version` in `Cargo.toml`.
-  # Every other job builds with stable or nightly, so nothing else would notice a
-  # newer API or syntax reaching the library. The version is read from the
-  # manifest, so the job cannot drift from the promise.
-  #
-  # Only the library is built, with every feature and with none. Tests and
-  # benches are not part of the promise: their dev-dependencies may need a newer
-  # toolchain.
-  msrv:
-    name: msrv
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the toolchain `rust-version` names
+      - name: unsafe-check (selftest)
+        run: python3 -B ci/unsafe_check.py --selftest
+      - name: unsafe-check
+        run: python3 -B ci/unsafe_check.py
+      - name: Install Rust (stable, nightly, MSRV, and bare-metal targets)
         shell: bash
         run: |
-          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt
+          rustup target add thumbv6m-none-eabi thumbv7em-none-eabihf
+          rustup toolchain install nightly --profile minimal --no-self-update
+          msrv="$(python3 -B -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
           echo "rust-version: $msrv"
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
           rustup toolchain install "$msrv" --profile minimal --no-self-update
-      - name: cargo +${{ env.MSRV }} build --lib --all-features
-        run: cargo +"$MSRV" build --lib --all-features
-      - name: cargo +${{ env.MSRV }} build --lib --no-default-features
-        run: cargo +"$MSRV" build --lib --no-default-features
-
-  # Two doc builds, and they are the only rustdoc-lint gates. The first is what a
-  # reader builds; the second is docs.rs's, with `--cfg docsrs` on nightly, which
-  # is where the `doc_cfg` attributes compile.
-  docs:
-    name: docs
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: bare-metal (thumbv6m-none-eabi)
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup toolchain install nightly --profile minimal --no-self-update
+          cargo build --lib --no-default-features --target thumbv6m-none-eabi
+          cargo build --lib --no-default-features --features alloc --target thumbv6m-none-eabi
+      - name: bare-metal (thumbv7em-none-eabihf)
+        run: |
+          cargo build --lib --no-default-features --target thumbv7em-none-eabihf
+          cargo build --lib --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - name: MSRV (cargo +${{ env.MSRV }} build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f Cargo.lock
+          cargo +"$MSRV" build --lib --all-features
+          cargo +"$MSRV" build --lib --no-default-features
+          rm -f Cargo.lock
       - name: cargo doc
         env:
           RUSTDOCFLAGS: -Dwarnings
@@ -282,22 +109,91 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings --cfg docsrs
         run: cargo +nightly doc --no-deps --all-features
+      - name: cargo package --list
+        run: cargo package --list
+      - name: cargo publish --dry-run
+        run: cargo publish --dry-run
 
-  # Where `unsafe` may be written: `unsafe_code` is lowered only on the modules
-  # `ci/unsafe_allowlist.txt` lists, and the crate root holds the lints that make
-  # every `unsafe` block state its proof. The checker reads the source and
-  # compiles nothing. Its selftest runs first, so a reader that stopped biting
-  # fails here rather than passing the live check.
-  unsafe-check:
-    name: unsafe-check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # Lints every feature combination (tests and all) and runs every test tier on
+  # each host OS. Each test log goes through `ci/require_tests.sh`, which fails
+  # a test binary that ran no test.
+  host:
+    name: host (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: python3 ci/unsafe_check.py --selftest
-        run: python3 ci/unsafe_check.py --selftest
-      - name: python3 ci/unsafe_check.py
-        run: python3 ci/unsafe_check.py
+      - name: Install Rust
+        # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: host-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Apply clippy lints
+        run: cargo hack clippy --feature-powerset --no-deps --all-targets -- -D warnings
+      # `--all-targets` selects only `test = true` targets, which leaves out
+      # the forget binary.
+      - name: Apply clippy lints to the forget binary
+        run: cargo clippy --all-features --no-deps --test forget -- -D warnings
+      - name: tests, core
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --no-default-features --lib 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: tests, alloc
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --no-default-features --features alloc --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: tests, std
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: tests, all
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --all-features --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # The leak paths leak by design (`tests/forget.rs`, `test = false`, and
+      # the arena's leak branch under `memslab_leak_tests`), so they run here,
+      # in a step of their own.
+      - name: tests, the leak paths
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memslab_leak_tests
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --all-features --lib --test forget -- leak_ 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      - name: doctests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --all-features --doc 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
 
   # miri over every unit and integration test and the doctests, with strict
   # provenance and symbolic alignment checks (`ci/miri_sb.sh`, `ci/miri_tb.sh`).
@@ -323,16 +219,15 @@ jobs:
       PROPTEST_CASES: 16
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust nightly, with miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-sb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-sb-${{ matrix.target }}-
+          key: miri-sb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Miri, Stacked Borrows
         run: bash ci/miri_sb.sh "${{ matrix.target }}"
       # The leak paths, on every target, with leak checks off: they leak by
@@ -449,16 +344,15 @@ jobs:
       PROPTEST_CASES: 16
     steps:
       - uses: actions/checkout@v7
+      - name: Install Rust nightly, with miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-tb-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-tb-${{ matrix.target }}-
+          key: miri-tb-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Miri, Tree Borrows
         run: bash ci/miri_tb.sh "${{ matrix.target }}"
       # The leak paths, on every target, with leak checks off: they leak by
@@ -579,20 +473,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-sanitizer-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-sanitizer-
       - name: Install Rust nightly, with rust-src
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
           rustup default nightly
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ASan, LSan and MSan
         run: bash ci/sanitizer.sh
       # The leak paths under ASan, with free slots poisoned and leak
@@ -703,18 +592,13 @@ jobs:
         --errors-for-leak-kinds=definite --track-origins=yes
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-valgrind-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-valgrind-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: valgrind
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install valgrind
         run: |
           sudo apt-get update
@@ -829,20 +713,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-
       - name: Install Rust nightly
         run: |
           rustup toolchain install nightly --profile minimal --no-self-update
           rustup override set nightly
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+          key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -937,18 +817,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-no-panic-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-no-panic-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: no-panic-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Before anything is built, so a symbol check that cannot fail is caught
       # even on a run where every shim links.
       - name: Prove the symbol check bites
@@ -988,18 +863,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-bench-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-bench-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo clippy -p memslab-bench --all-targets -- -D warnings
         run: cargo clippy -p memslab-bench --all-targets -- -D warnings
       - name: cargo bench -p memslab-bench --no-run
@@ -1074,19 +944,3 @@ jobs:
             echo "::error::G1: $per instructions per pair, outside [$G1_FLOOR, $G1_BUDGET]"
             exit 1
           fi
-
-  # What crates.io would receive: the file list, which `include` in
-  # `Cargo.toml` decides, then a dry-run publish, which builds the packaged
-  # crate on its own.
-  package:
-    name: package
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo package --list
-        run: cargo package --list
-      - name: cargo publish --dry-run
-        run: cargo publish --dry-run

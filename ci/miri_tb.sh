@@ -1,10 +1,8 @@
-#!/bin/bash
-# Borrowed from al8n/memspan, `ci/miri_tb.sh` at `e793502` (main; the file is
-# byte-identical at `8e9275f`). memslab changed nothing but this header.
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 
-if [ -z "$1" ]; then
-  echo "Error: TARGET is not provided"
+if [ -z "${1:-}" ]; then
+  echo "Error: TARGET is not provided" >&2
   exit 1
 fi
 
@@ -31,11 +29,12 @@ if [ "$(uname)" = "Linux" ]; then
   esac
 fi
 
-rustup toolchain install nightly --component miri
+rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
 rustup override set nightly
-cargo miri setup
+cargo miri setup --target "$TARGET"
 
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows"
 
-cargo miri test --lib --tests --target "$TARGET"
+python3 -B ci/miri_run.py --selftest
+python3 -B ci/miri_run.py --label "memslab (tree)" --package memslab --target "$TARGET" --require-each
 cargo miri test --doc --target "$TARGET"
