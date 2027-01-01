@@ -52,6 +52,10 @@ name = "echo-memslab"
 path = "src/bin/echo_memslab.rs"
 
 [[bin]]
+name = "echo-memslab-batch"
+path = "src/bin/echo_memslab_batch.rs"
+
+[[bin]]
 name = "load"
 path = "src/bin/load.rs"
 

@@ -70,6 +70,14 @@ def main() -> None:
     parser.add_argument("servers", nargs="+", metavar="name=program")
     options = parser.parse_args()
     servers = dict(server.split("=", 1) for server in options.servers)
+    batch_bin = HERE / "target" / "release" / "echo-memslab-batch"
+    if batch_bin.exists() and "memslab-batch" not in servers:
+        updated: dict[str, str] = {}
+        for k, v in servers.items():
+            updated[k] = v
+            if k == "memslab":
+                updated["memslab-batch"] = str(batch_bin)
+        servers = updated
     names = list(servers)
 
     print(f"| Connections | Bytes | Server | Messages/s | Against {names[0]} "
