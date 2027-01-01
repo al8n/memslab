@@ -598,9 +598,20 @@ impl<K: Kernel> Driver<K> {
   /// for it.
   #[inline]
   fn lend_buffers(&mut self) -> bool {
-    let mut behind = false;
-    for group in 0..self.groups.len() {
+    let mut fill_mask = self.groups.needs_fill();
+    let mut wake_mask = self.ops.waiting_mask();
+    if (fill_mask | wake_mask) == 0 {
+      return false;
+    }
+    while fill_mask != 0 {
+      let group = fill_mask.trailing_zeros() as u8;
+      fill_mask &= fill_mask.wrapping_sub(1);
       self.groups.fill(group, &self.pool);
+    }
+    let mut behind = false;
+    while wake_mask != 0 {
+      let group = wake_mask.trailing_zeros() as u8;
+      wake_mask &= wake_mask.wrapping_sub(1);
       let lent = self.groups.lent(group);
       self.ops.wake(group, lent);
       behind |= lent > 0 && self.ops.first_waiting(group).is_some();

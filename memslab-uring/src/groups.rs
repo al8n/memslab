@@ -179,7 +179,12 @@ impl Group {
 
 /// The groups of a ring. Group `n` lends the slots of the pool's class `n`.
 #[derive(Debug)]
-pub(crate) struct Groups(Held<Group>);
+pub(crate) struct Groups {
+  groups: Held<Group>,
+  /// One bit per group that currently has at least one free buffer-ring number
+  /// waiting to be filled from the pool.
+  needs_fill: u8,
+}
 
 impl Groups {
   /// The memory that one number of a group takes, in bytes.
@@ -191,24 +196,32 @@ impl Groups {
   pub(crate) fn new(pool: &LocalSlabPool, len: u32, page: usize) -> Result<Self, OutOfMemory> {
     let classes = pool.classes();
     let mut groups = reserve(classes.len() as u32)?;
-    for (class, _) in classes {
-      groups.push(Group::new(class, len, page)?);
+    let mut needs_fill = 0_u8;
+    for (index, (class, _)) in classes.enumerate() {
+      let group = Group::new(class, len, page)?;
+      if !group.free.is_empty() {
+        needs_fill |= 1_u8.wrapping_shl(index as u32);
+      }
+      groups.push(group);
     }
-    Ok(Self(Held::new(groups)))
+    Ok(Self {
+      groups: Held::new(groups),
+      needs_fill,
+    })
   }
 
   /// Says whether the kernel may use a buffer. If it may, a drop leaks them all,
   /// and the memory in which they are lent.
   #[inline]
   pub(crate) const fn hold(&mut self, held: bool) {
-    self.0.hold(held);
+    self.groups.hold(held);
   }
 
   /// What the kernel has to be told about each group.
   #[inline]
   pub(crate) fn registrations(&self) -> impl Iterator<Item = io_uring_buf_reg> + '_ {
     (0..)
-      .zip(self.0.iter())
+      .zip(self.groups.iter())
       .map(|(number, group)| group.ring.registration(number))
   }
 
@@ -216,19 +229,28 @@ impl Groups {
   #[inline]
   pub(crate) fn len(&self) -> u8 {
     // A pool has eight classes at the most.
-    self.0.len() as u8
+    self.groups.len() as u8
+  }
+
+  /// Bitmask of groups that have at least one free buffer-ring number to fill.
+  #[inline]
+  pub(crate) const fn needs_fill(&self) -> u8 {
+    self.needs_fill
   }
 
   /// How many buffers of `group` the kernel can have.
   #[inline]
   pub(crate) fn lent(&self, group: u8) -> u32 {
-    self.0.get(usize::from(group)).map_or(0, |group| group.lent)
+    self
+      .groups
+      .get(usize::from(group))
+      .map_or(0, |group| group.lent)
   }
 
   /// How many buffers the kernel can have in all, and how many are doubtful.
   #[inline]
   pub(crate) fn counts(&self) -> (u32, u32) {
-    self.0.iter().fold((0, 0), |(lent, doubtful), group| {
+    self.groups.iter().fold((0, 0), |(lent, doubtful), group| {
       (
         lent.saturating_add(group.lent),
         doubtful.saturating_add(group.doubtful),
@@ -240,17 +262,18 @@ impl Groups {
   /// are any of both.
   #[inline]
   pub(crate) fn fill(&mut self, group: u8, pool: &LocalSlabPool) {
-    let Some(group) = self.0.get_mut(usize::from(group)) else {
+    let Some(entry) = self.groups.get_mut(usize::from(group)) else {
       return;
     };
-    while !group.free.is_empty() {
-      let Some(lease) = pool.checkout_slot(group.class) else {
+    while !entry.free.is_empty() {
+      let Some(lease) = pool.checkout_slot(entry.class) else {
         return;
       };
-      if group.lend(lease).is_err() {
+      if entry.lend(lease).is_err() {
         return;
       }
     }
+    self.needs_fill &= !1_u8.wrapping_shl(u32::from(group));
   }
 
   /// Lends a buffer that the kernel has filled before once more. If the group
@@ -258,9 +281,11 @@ impl Groups {
   #[inline]
   pub(crate) fn lend_again(&mut self, lease: SlabLease) {
     if let Some((class, _)) = lease.slot()
-      && let Some(group) = self.0.get_mut(class.index())
+      && let Some(group) = self.groups.get_mut(class.index())
+      && group.lend(lease).is_ok()
+      && group.free.is_empty()
     {
-      drop(group.lend(lease));
+      self.needs_fill &= !1_u8.wrapping_shl(class.index() as u32);
     }
   }
 
@@ -276,15 +301,20 @@ impl Groups {
   /// buffer, and has written `len` bytes to its start.
   #[inline]
   pub(crate) unsafe fn take(&mut self, group: u8, number: u16, len: u32) -> Option<SlabLease> {
-    let group = self.0.get_mut(usize::from(group))?;
+    let bit = 1_u8.wrapping_shl(u32::from(group));
+    let group = self.groups.get_mut(usize::from(group))?;
     // SAFETY: the caller's.
-    unsafe { group.take(number, len) }
+    let lease = unsafe { group.take(number, len) };
+    if lease.is_some() {
+      self.needs_fill |= bit;
+    }
+    lease
   }
 
   /// Notes that an error has named the buffer `number` of `group`.
   #[inline]
   pub(crate) fn doubt(&mut self, group: u8, number: u16) {
-    if let Some(group) = self.0.get_mut(usize::from(group)) {
+    if let Some(group) = self.groups.get_mut(usize::from(group)) {
       group.doubt(number);
     }
   }
