@@ -49,3 +49,7 @@ harness = false
 [[bench]]
 name = "vec_cache"
 harness = false
+
+[[bench]]
+name = "icount"
+harness = false
