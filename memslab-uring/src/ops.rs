@@ -246,6 +246,8 @@ pub(crate) struct OpTable {
   to_cancel: List,
   /// The receives that wait for a buffer, for each group, the oldest first.
   waiting: [List; MAX_CLASSES],
+  /// Bitmask of groups whose `waiting` list is non-empty.
+  waiting_mask: u8,
   /// How many wait in all of them.
   all_waiting: u32,
   ended: List,
@@ -285,6 +287,7 @@ impl OpTable {
       to_submit: List::EMPTY,
       to_cancel: List::EMPTY,
       waiting: [List::EMPTY; MAX_CLASSES],
+      waiting_mask: 0,
       all_waiting: 0,
       ended: List::EMPTY,
     })
@@ -451,6 +454,7 @@ impl OpTable {
     }
     if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
       waiting.push(&mut self.slots, index, queue);
+      self.waiting_mask |= 1_u8.wrapping_shl(u32::from(group));
       self.all_waiting = self.all_waiting.saturating_add(1);
     }
   }
@@ -474,6 +478,12 @@ impl OpTable {
     self.waiting.get(usize::from(group))?.first()
   }
 
+  /// Bitmask of groups that have at least one receive waiting for a buffer.
+  #[inline]
+  pub(crate) const fn waiting_mask(&self) -> u8 {
+    self.waiting_mask
+  }
+
   /// How many receives wait for a buffer.
   #[inline]
   pub(crate) const fn waiting(&self) -> u32 {
@@ -486,6 +496,9 @@ impl OpTable {
   fn leave(&mut self, group: u8, index: u32) {
     if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
       waiting.remove(&mut self.slots, index, queue);
+      if waiting.is_empty() {
+        self.waiting_mask &= !1_u8.wrapping_shl(u32::from(group));
+      }
       self.all_waiting = self.all_waiting.saturating_sub(1);
     }
   }
