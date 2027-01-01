@@ -5,7 +5,9 @@
 name: uring-bench
 
 on:
-  pull_request:
+  push:
+    branches:
+      - main
     paths:
       - 'memslab-uring/bench/**'
       - '.github/workflows/uring-bench.yml'
@@ -15,8 +17,8 @@ env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
 
 jobs:
   bench:
@@ -34,6 +36,12 @@ jobs:
           rustup update stable --no-self-update && rustup default stable && rustup component add clippy
           sudo apt-get update
           sudo apt-get install -y liburing-dev valgrind strace
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "memslab-uring/bench -> target"
+          key: uring-bench
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build memslab's server, the client and the one in C
         run: |
           cargo clippy --release --all-targets -- -D warnings

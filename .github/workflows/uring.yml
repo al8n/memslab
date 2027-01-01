@@ -51,6 +51,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-build-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo clippy -p memslab-uring --all-targets
         run: cargo clippy -p memslab-uring --all-targets --no-deps -- -D warnings
       - name: cargo doc -p memslab-uring
@@ -94,6 +99,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test -p memslab-uring
         shell: bash
         run: |
@@ -290,14 +300,19 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
           rustup default nightly
-          cargo miri setup
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-miri-${{ matrix.model }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Setup miri
+        run: cargo miri setup
       - name: cargo miri test -p memslab-uring
         shell: bash
         run: |
           set -euo pipefail
-          log="$(mktemp)"
-          cargo miri test -p memslab-uring --lib 2>&1 | tee "$log"
-          bash ci/require_tests.sh "$log"
+          python3 -B ci/miri_run.py --selftest
+          python3 -B ci/miri_run.py --label "uring (${{ matrix.model }})" --package memslab-uring --lib-only --require-each
       - name: A tail stored without release (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
@@ -326,9 +341,7 @@ jobs:
         run: |
           set -euo pipefail
           export MIRIFLAGS="$MIRIFLAGS -Zmiri-ignore-leaks"
-          log="$(mktemp)"
-          cargo miri test -p memslab-uring --lib -- leak_ 2>&1 | tee "$log"
-          bash ci/require_tests.sh "$log"
+          python3 -B ci/miri_run.py --label "uring leak paths (${{ matrix.model }})" --package memslab-uring --lib-only --filter leak_ --require-each
       - name: A drop that frees what the kernel still uses (MUST FAIL)
         if: ${{ !cancelled() }}
         env:
@@ -362,6 +375,11 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src --no-self-update
           rustup default nightly
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-sanitizer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # ThreadSanitizer knows what libc's functions do to memory, and nothing of
       # a system call that rustix makes itself. Then it takes two rings that were
       # mapped at one address, one after the other, for a race. So rustix goes
@@ -438,8 +456,14 @@ jobs:
       - name: Install Rust and Valgrind
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
           sudo apt-get update
           sudo apt-get install -y valgrind
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-count-${{ env.TOOLCHAIN }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Every step of an echo
         run: python3 ci/count_steps.py --toolchain "$TOOLCHAIN"
 
@@ -455,6 +479,12 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal --no-self-update
           rustup override set nightly
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "memslab-uring/fuzz -> target"
+          key: uring-fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -503,6 +533,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: uring-no-panic-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prove the symbol check bites
         run: python3 ci/no_panic_shims.py --selftest --package uring-no-panic-shims
       - name: Every shim links, runs and is a defined function (release)
