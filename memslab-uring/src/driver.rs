@@ -137,12 +137,12 @@ pub(crate) enum Happened {
     result: Result<(), Errno>,
   },
   /// A send is over. So many of its bytes were sent, and that is all, unless it has
-  /// failed.
+  /// failed. A received buffer was already recycled, so `bytes` is `None`.
   Sent {
     token: u64,
     sent: usize,
     failed: Option<Errno>,
-    bytes: TxBuf,
+    bytes: Option<TxBuf>,
   },
   /// A socket is closed. All of its operations had their last events before.
   Closed { token: u64 },
@@ -252,6 +252,9 @@ pub(crate) struct Driver<K: Kernel> {
   /// How many slots of any kind have an entry in the kernel, or on the way
   /// there.
   in_kernel: u32,
+  /// The owning ring's number, used to recycle `TxBuf::Received` buffers from
+  /// this ring directly inside `end_send`.
+  ring_number: Option<u32>,
   /// The completions that named no entry in the kernel.
   strays: u64,
   /// Whether a method is at work. After a panic it stays up for good.
@@ -308,6 +311,7 @@ impl<K: Kernel> Driver<K> {
       kernel,
       pool: pool.clone(),
       in_kernel: 0,
+      ring_number: None,
       strays: 0,
       busy: false,
       lost: false,
@@ -316,6 +320,14 @@ impl<K: Kernel> Driver<K> {
     // From here on only the drop knows whether the kernel is done with it.
     ring.hold(true);
     Ok(ring)
+  }
+
+  /// Records the owning [`Ring`](crate::Ring)'s number so `end_send` can recycle
+  /// received buffers belonging to this ring without returning them through
+  /// [`Happened::Sent`].
+  #[inline]
+  pub(crate) const fn set_ring_number(&mut self, number: u32) {
+    self.ring_number = Some(number);
   }
 
   /// Says whether the kernel may use what the ring's tables hold. If it may, a
@@ -508,11 +520,14 @@ impl<K: Kernel> Driver<K> {
   /// the pool wipes every slot that comes back, the pool gets the buffer.
   #[inline]
   pub(crate) fn recycle(&mut self, lease: SlabLease) {
-    self.work(|ring| {
-      if ring.knows() && !ring.pool.zeroize_on_return() {
-        ring.groups.lend_again(lease);
-      }
-    });
+    self.work(|ring| ring.recycle_inner(lease));
+  }
+
+  #[inline]
+  fn recycle_inner(&mut self, lease: SlabLease) {
+    if self.knows() && !self.pool.zeroize_on_return() {
+      self.groups.lend_again(lease);
+    }
   }
 
   /// Cancels an operation. Whether it was not over yet: its last event still
@@ -1094,6 +1109,15 @@ impl<K: Kernel> Driver<K> {
     let (bytes, sent) = self.sends.take(index)?;
     self.sockets.set_sends(self.ops.at(index)?.socket(), false);
     let token = self.release(index)?.token;
+    let bytes = match bytes {
+      TxBuf::Received(buf) if self.ring_number.is_some() => {
+        if Some(buf.ring()) == self.ring_number {
+          self.recycle_inner(buf.into_lease());
+        }
+        None
+      }
+      bytes => Some(bytes),
+    };
     Some(Happened::Sent {
       token,
       sent,

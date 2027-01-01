@@ -682,6 +682,7 @@ impl Model {
         failed,
         bytes,
       } => {
+        let bytes = bytes.expect("model drives Driver directly without a Ring number");
         let expected = self.over(token);
         assert_eq!(expected.work, Work::Send);
         let len = bytes.data().len();

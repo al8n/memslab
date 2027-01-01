@@ -137,6 +137,12 @@ impl RxBuf {
     Self { lease, ring }
   }
 
+  /// The number of the ring that received this buffer.
+  #[inline]
+  pub(crate) const fn ring(&self) -> u32 {
+    self.ring
+  }
+
   /// The bytes. There is at least one.
   #[inline]
   pub fn data(&self) -> &[u8] {
@@ -352,9 +358,12 @@ impl Ring {
   #[inline]
   pub fn new(config: &RingConfig, rx: &LocalSlabPool) -> Result<Self, SetupError> {
     let sizes = config.resolve(rx).map_err(SetupError::Config)?;
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut driver = Driver::new(Linux, &sizes, rx)?;
+    driver.set_ring_number(number);
     Ok(Self {
-      driver: Driver::new(Linux, &sizes, rx)?,
-      number: NEXT.fetch_add(1, Ordering::Relaxed),
+      driver,
+      number,
       _not_send: PhantomData,
     })
   }
@@ -636,13 +645,7 @@ impl Ring {
         token,
         sent,
         failed: failed.map(OsError::new),
-        bytes: match bytes {
-          TxBuf::Received(buf) => {
-            self.recycle(buf);
-            None
-          }
-          bytes => Some(bytes),
-        },
+        bytes,
       },
       Happened::Closed { token } => Event::Closed { token },
       Happened::Woken => Event::Woken,

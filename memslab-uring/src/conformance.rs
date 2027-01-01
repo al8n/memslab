@@ -1823,7 +1823,8 @@ impl<W: World> Stage<W> {
           bytes,
         } => {
           let failed = failed.map(|errno| format!(", and fails with {}", name(errno)));
-          let (all, failed) = (bytes.data().len(), failed.unwrap_or_default());
+          let all = bytes.as_ref().map_or(sent, |bytes| bytes.data().len());
+          let failed = failed.unwrap_or_default();
           (token, format!("has sent {sent} of {all}{failed}"))
         }
         Happened::Closed { token } => {

@@ -202,7 +202,8 @@ fn events(ring: &mut Driver<Sim>) -> Vec<String> {
         bytes,
       } => {
         let failed = failed.map_or_else(String::new, |errno| format!(" {}", short(errno)));
-        format!("{token}>{sent}/{}{failed}", bytes.data().len())
+        let all = bytes.as_ref().map_or(sent, |bytes| bytes.data().len());
+        format!("{token}>{sent}/{all}{failed}")
       }
       Happened::Went { token, result, .. } => format!("{token}+{result}"),
       Happened::Ended { token, result, .. } => match result {
@@ -1144,7 +1145,9 @@ fn send(ring: &mut Driver<Sim>, socket: Key, bytes: impl Into<TxBuf>, token: u64
 /// The next thing that has happened, which has to be a send that is over.
 fn sent(ring: &mut Driver<Sim>) -> TxBuf {
   match ring.next() {
-    Some(Happened::Sent { bytes, .. }) => bytes,
+    Some(Happened::Sent {
+      bytes: Some(bytes), ..
+    }) => bytes,
     other => panic!("not a send: {other:?}"),
   }
 }
