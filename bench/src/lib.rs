@@ -89,6 +89,10 @@ pub trait BenchPool {
   fn free_slots(&self) -> Vec<u16> {
     Vec::new()
   }
+
+  /// Updates `min_free` in place with the current free-slot count of each
+  /// class without allocating.
+  fn record_min_free(&self, _min_free: &mut [u16]) {}
 }
 
 /// The status quo: a 16 KiB RX buffer and a 16 KiB TX buffer per connection,
@@ -300,6 +304,13 @@ impl BenchPool for SlabSubject {
       .map(|(class, _)| self.pool.stats(class).map_or(0, |stats| stats.free()))
       .collect()
   }
+
+  fn record_min_free(&self, min_free: &mut [u16]) {
+    for (least, (class, _)) in min_free.iter_mut().zip(self.pool.classes()) {
+      let free = self.pool.stats(class).map_or(0, |stats| stats.free());
+      *least = (*least).min(free);
+    }
+  }
 }
 
 impl BenchLease for SlabLease {
@@ -375,12 +386,10 @@ fn cycle<P: BenchPool>(pool: &mut P, first: usize, count: usize, min_free: &mut 
       (conn, tx, rx)
     })
     .collect();
-  // The peak: every lease of the cycle is out. Sampled only when tracked, so
-  // an untracked cycle allocates nothing for it.
+  // The peak: every lease of the cycle is out. Sampled in place only when
+  // tracked, so no subject allocates inside a cycle for it.
   if !min_free.is_empty() {
-    for (least, free) in min_free.iter_mut().zip(pool.free_slots()) {
-      *least = (*least).min(free);
-    }
+    pool.record_min_free(min_free);
   }
   for (conn, mut tx, mut rx) in held {
     tx.write(&REQUEST);
@@ -454,8 +463,11 @@ pub fn idle_active<P: BenchPool>(
   let mut latency = Histogram::<u64>::new(3).expect("3 significant figures is a valid precision");
   for _ in 0..cycles {
     let start = Instant::now();
-    cycle(pool, 0, active, &mut min_free);
-    latency.saturating_record(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    cycle(pool, 0, active, &mut []);
+    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    latency
+      .record(nanos)
+      .expect("auto-resizing histogram records every u64 nanosecond duration");
   }
   let rss_steady = vm_rss_kib();
 
