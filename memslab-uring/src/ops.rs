@@ -246,6 +246,8 @@ pub(crate) struct OpTable {
   to_cancel: List,
   /// The receives that wait for a buffer, for each group, the oldest first.
   waiting: [List; MAX_CLASSES],
+  /// Bitmask of groups whose `waiting` list is non-empty.
+  waiting_mask: u8,
   /// How many wait in all of them.
   all_waiting: u32,
   ended: List,
@@ -285,6 +287,7 @@ impl OpTable {
       to_submit: List::EMPTY,
       to_cancel: List::EMPTY,
       waiting: [List::EMPTY; MAX_CLASSES],
+      waiting_mask: 0,
       all_waiting: 0,
       ended: List::EMPTY,
     })
@@ -452,6 +455,21 @@ impl OpTable {
     if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
       waiting.push(&mut self.slots, index, queue);
       self.all_waiting = self.all_waiting.saturating_add(1);
+      self.sync_waiting_mask(group);
+    }
+  }
+
+  /// Sets or clears `group`'s bit in `waiting_mask` to match whether
+  /// `self.waiting[group]` is non-empty.
+  #[inline]
+  fn sync_waiting_mask(&mut self, group: u8) {
+    if let Some(waiting) = self.waiting.get(usize::from(group)) {
+      let bit = 1_u8.wrapping_shl(u32::from(group));
+      if waiting.is_empty() {
+        self.waiting_mask &= !bit;
+      } else {
+        self.waiting_mask |= bit;
+      }
     }
   }
 
@@ -474,6 +492,24 @@ impl OpTable {
     self.waiting.get(usize::from(group))?.first()
   }
 
+  /// Bitmask of groups that have at least one receive waiting for a buffer.
+  #[inline]
+  pub(crate) const fn waiting_mask(&self) -> u8 {
+    self.waiting_mask
+  }
+
+  /// Bitmask computed directly from the waiting lists, for model checks.
+  #[cfg(any(test, memslab_uring_sim))]
+  pub(crate) fn expected_waiting_mask(&self) -> u8 {
+    let mut mask = 0_u8;
+    for (index, waiting) in self.waiting.iter().enumerate() {
+      if !waiting.is_empty() {
+        mask |= 1_u8.wrapping_shl(index as u32);
+      }
+    }
+    mask
+  }
+
   /// How many receives wait for a buffer.
   #[inline]
   pub(crate) const fn waiting(&self) -> u32 {
@@ -487,6 +523,7 @@ impl OpTable {
     if let Some(waiting) = self.waiting.get_mut(usize::from(group)) {
       waiting.remove(&mut self.slots, index, queue);
       self.all_waiting = self.all_waiting.saturating_sub(1);
+      self.sync_waiting_mask(group);
     }
   }
 

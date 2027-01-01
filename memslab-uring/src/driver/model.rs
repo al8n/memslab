@@ -762,6 +762,16 @@ impl Model {
   /// Holds the ring's accounts of what the kernel has against the kernel's.
   fn check(&mut self) {
     assert_eq!(self.ring.strays(), 0, "a completion for nobody");
+    assert_eq!(
+      self.ring.groups.needs_fill(),
+      self.ring.groups.expected_needs_fill(),
+      "needs_fill mask disagrees with group free lists"
+    );
+    assert_eq!(
+      self.ring.ops.waiting_mask(),
+      self.ring.ops.expected_waiting_mask(),
+      "waiting_mask disagrees with waiting receive lists"
+    );
     let unread = self.ring.instance.completions().unread();
     assert!(unread.len() <= self.sizes.waiting() as usize);
     assert_eq!(self.ring.instance.completions().lost(), 0);
