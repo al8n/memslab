@@ -385,3 +385,55 @@ fn relocate_from_heap_to_slab_wipes_the_old_buffer() {
   assert_eq!(lease.data(), SECRET);
   drop(held);
 }
+
+#[test]
+fn to_vec_refusal_reports_alloc_and_keeps_the_lease() {
+  let pool = pool(&[ClassSpec::new(4096, 1)]);
+  let mut slab = pool.checkout(0).unwrap();
+  let (empty, counts) = measure(|| slab.to_vec().unwrap());
+  assert!(empty.is_empty());
+  assert_eq!(counts, Counts::default());
+
+  slab.extend_from_slice(SECRET).unwrap();
+  let slot = slab.slot();
+  counting::fail_next_alloc();
+  let refused = slab.to_vec().unwrap_err();
+  assert_eq!(alloc_bytes(refused), SECRET.len());
+  assert_eq!((slab.slot(), slab.data()), (slot, &SECRET[..]));
+
+  let mut heap = pool.checkout(0).unwrap();
+  assert!(heap.is_heap());
+  heap.extend_from_slice(SECRET).unwrap();
+  counting::fail_next_alloc();
+  let refused = heap.to_vec().unwrap_err();
+  assert_eq!(alloc_bytes(refused), SECRET.len());
+  assert_eq!(heap.data(), SECRET);
+  drop((heap, slab));
+}
+
+#[test]
+fn relocate_wipes_heap_to_heap_and_compacting_keeps_wipe_bound() {
+  let pool = wiping(&[ClassSpec::new(4096, 1)]);
+  let held = pool.checkout(0).unwrap();
+
+  let mut lease = pool.checkout(0).unwrap();
+  assert!(lease.is_heap());
+  write_secret(&mut lease);
+  arm();
+  let moved = lease.relocate(10_000).unwrap();
+  assert!(moved.is_heap());
+  assert_eq!(probed(), [0; 12]);
+  assert_eq!(moved.data(), SECRET);
+  drop(moved);
+
+  let mut lease = pool.checkout(0).unwrap();
+  assert!(lease.is_heap());
+  write_secret(&mut lease);
+  lease.consume(6).unwrap();
+  let moved = lease.relocate(10).unwrap();
+  assert_eq!(moved.data(), b"SECRET");
+  arm();
+  drop(moved);
+  assert_eq!(probed(), [0; 12]);
+  drop(held);
+}
