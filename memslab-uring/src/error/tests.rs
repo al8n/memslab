@@ -72,3 +72,93 @@ fn needs_and_steps_have_names_of_their_own() {
   names.dedup();
   assert_eq!(names.len(), count);
 }
+
+#[test]
+fn config_submit_shutdown_and_turn_errors_format_and_expose_payloads() {
+  let too_many = TooManyCompletions::new(70_000, 65_536);
+  assert_eq!((too_many.needed(), too_many.allowed()), (70_000, 65_536));
+  assert_eq!(
+    too_many.to_string(),
+    "70000 completions could wait at once, and the kernel's queue holds 65536"
+  );
+
+  let oom = OutOfMemory::new(4096);
+  assert_eq!(oom.bytes(), 4096);
+  assert_eq!(
+    SetupError::Memory(oom).to_string(),
+    "the allocator refused 4096 bytes"
+  );
+
+  let limit = DescriptorLimit::new(512, 256);
+  assert_eq!((limit.needed(), limit.allowed()), (512, 256));
+  assert_eq!(
+    SetupError::Descriptors(limit).to_string(),
+    "512 sockets, and RLIMIT_NOFILE allows this process 256 descriptors in all"
+  );
+
+  for (error, expected) in [
+    (
+      RingConfigError::NoOps,
+      "a ring needs at least one operation",
+    ),
+    (
+      RingConfigError::NoSockets,
+      "a ring needs at least one socket",
+    ),
+    (
+      RingConfigError::TooManySockets(200_000),
+      "200000 sockets: more than 131072",
+    ),
+    (
+      RingConfigError::Rx(3),
+      "3 receive buffers for each size class: not a power of two up to 32768",
+    ),
+    (
+      RingConfigError::Sq(0),
+      "a submission queue of 0: not between 1 and 32768",
+    ),
+    (
+      RingConfigError::Completions(too_many),
+      "70000 completions could wait at once, and the kernel's queue holds 65536",
+    ),
+  ] {
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(SetupError::Config(error).to_string(), expected);
+  }
+
+  for (error, expected) in [
+    (SubmitError::Full, "the ring is full"),
+    (
+      SubmitError::UnknownSocket,
+      "not an open socket of this ring",
+    ),
+    (
+      SubmitError::UnknownClass,
+      "not a size class of this ring's receive pool",
+    ),
+    (SubmitError::RecvInFlight, "the socket receives already"),
+    (SubmitError::SendInFlight, "the socket sends already"),
+  ] {
+    assert_eq!(error.to_string(), expected);
+  }
+
+  assert_eq!(UnknownSocket.to_string(), "not an open socket of this ring");
+  assert_eq!(
+    ShutdownError::UnknownSocket.to_string(),
+    "not an open socket of this ring"
+  );
+  assert!(
+    ShutdownError::Refused(OsError::new(Errno::NOTCONN))
+      .to_string()
+      .starts_with("the system refused to shut the socket down: ")
+  );
+  assert_eq!(
+    TurnError::Lost.to_string(),
+    "nobody knows any more what the kernel has"
+  );
+  assert!(
+    TurnError::Refused(OsError::new(Errno::AGAIN))
+      .to_string()
+      .starts_with("the kernel refused to go on: ")
+  );
+}
