@@ -1561,6 +1561,269 @@ fn a_listener_closes_behind_its_accepts() {
   assert_eq!(ring.accept(listener, 4), Err(SubmitError::UnknownSocket));
 }
 
+/// Receives on two size classes of one pool use independent buffer rings,
+/// wait queues, recycling routes, and doubtful-buffer accounting.
+#[test]
+fn receives_use_each_size_class_independently() {
+  let classes = [ClassSpec::new(4096, 1), ClassSpec::new(8192, 2)];
+  let pool = LocalSlabPool::new(PoolConfig::new().with_classes(&classes)).unwrap();
+  let (c0, c1) = (
+    pool.classes().next().unwrap().0,
+    pool.classes().nth(1).unwrap().0,
+  );
+  let sizes = RingConfig::new(8, 4).with_rx(2).resolve(&pool).unwrap();
+  let sim = Sim::new(Release::V6_18);
+  sim.rule(|rules| rules.no_early_close = true);
+  let mut ring = Driver::new(sim.clone(), &sizes, &pool).unwrap();
+
+  let (s0a, far0a) = adopt(&sim, &mut ring);
+  let (s0b, far0b) = adopt(&sim, &mut ring);
+  let (s1, far1) = adopt(&sim, &mut ring);
+  ring.recv(s0a, 0, 1).unwrap();
+  ring.recv(s0b, 0, 2).unwrap();
+  ring.recv(s1, 1, 3).unwrap();
+  turn(&mut ring);
+  assert_eq!(ring.buffers(), (3, 0));
+
+  // Class 1 receives 6000 bytes into a single 8 KiB slot, and recycles to class 1.
+  let big = vec![0xAB; 6000];
+  sim.send(&far1, &big);
+  ring.turn(Wait::forever()).unwrap();
+  let (token, lease1) = received(&mut ring);
+  assert_eq!(token, 3);
+  assert_eq!(lease1.slot().map(|(class, _)| class), Some(c1));
+  assert_eq!(lease1.data(), &big[..]);
+  ring.recycle(lease1);
+  assert_eq!(pool.stats(c1).unwrap().free(), 0);
+  assert_eq!(ring.buffers(), (3, 0));
+
+  // Exhaust class 0's sole slot and hold it so s0b waits on group 0.
+  sim.send(&far0a, b"hold0");
+  sim.send(&far0b, b"wait0");
+  turn(&mut ring);
+  let (token, held0) = received(&mut ring);
+  assert_eq!((token, held0.slot().map(|(class, _)| class)), (1, Some(c0)));
+  assert!(ring.next().is_none());
+  assert_eq!(ring.waiting(), 1);
+
+  // While group 0 is exhausted and waiting, group 1 still receives immediately.
+  sim.send(&far1, b"class1-ok");
+  ring.turn(Wait::forever()).unwrap();
+  let (token, lease1) = received(&mut ring);
+  assert_eq!((token, lease1.data()), (3, &b"class1-ok"[..]));
+  assert_eq!(lease1.slot().map(|(class, _)| class), Some(c1));
+  ring.recycle(lease1);
+
+  // A doubtful buffer on group 1 does not affect group 0.
+  sim.send(&far1, b"after-doubt");
+  sim.choose([1, 2]);
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), NOTHING);
+  assert_eq!(ring.buffers(), (1, 1));
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["3<after-doubt"]);
+
+  // Recycling class 0's slot unblocks s0b.
+  ring.recycle(held0);
+  ring.turn(Wait::forever()).unwrap();
+  assert_eq!(events(&mut ring), ["2<wait0"]);
+  drop(ring);
+  assert_eq!(
+    (
+      pool.stats(c0).unwrap().free(),
+      pool.stats(c1).unwrap().free()
+    ),
+    (1, 2)
+  );
+}
+
+/// Linux 6.1 workers can return a provided buffer with 0 bytes at EOF. The
+/// slot must go back to its pool, never surface as an empty `Received`, and
+/// the receive must still end with `RecvEnd::Eof`.
+#[test]
+fn an_empty_buffer_at_eof_returns_its_slot_and_ends_with_eof() {
+  let (sim, pool) = (Sim::new(Release::V6_18), pool());
+  let mut ring = ring_on(&sim, &pool);
+  let (socket, _far) = adopt(&sim, &mut ring);
+  let op = ring.recv(socket, 0, 1).unwrap();
+  turn(&mut ring);
+  assert_eq!((ring.buffers(), free(&pool)), ((2, 0), 2));
+
+  // Non-last empty buffer (MORE set): slot returns to pool, no event emitted.
+  let more_buf0 = IoringCqeFlags::BUFFER | IoringCqeFlags::MORE;
+  sim.forge(Completion::new(op.pack(), 0, more_buf0));
+  assert_eq!(events(&mut ring), NOTHING);
+  assert_eq!((ring.buffers(), free(&pool)), ((1, 0), 3));
+
+  // Final empty buffer (no MORE, bid 1): slot returns to pool and ends as Eof.
+  let last_buf1 = IoringCqeFlags::from_bits_retain(IoringCqeFlags::BUFFER.bits() | (1 << 16));
+  sim.forge(Completion::new(op.pack(), 0, last_buf1));
+  assert_eq!(events(&mut ring), ["1!Eof"]);
+  assert_eq!((ring.buffers(), free(&pool)), ((0, 0), 4));
+  drop(ring);
+  assert_eq!(free(&pool), 4);
+}
+
+/// When a batch spans more than one submission queue and `make_room` is refused
+/// for lack of memory, neither the written SQ entries nor the still-queued ops
+/// are lost, and the next turn delivers all of them.
+#[test]
+fn make_room_failure_preserves_queued_and_written_entries() {
+  let sim = Sim::new(Release::V6_18);
+  sim.rule(|rules| rules.no_early_close = true);
+  let mut ring = Driver::new(sim.clone(), &sizes(12, 1, 4), &pool()).unwrap();
+  // Arm the bell first so all 4 SQ slots belong to the batch below.
+  turn(&mut ring);
+  for token in 0..10 {
+    start(&mut ring, Work::Nop, None, token);
+  }
+  let calls = sim.calls(Call::Enter);
+  sim.refuse(Call::Enter, calls + 1, Errno::AGAIN);
+  sim.refuse(Call::Enter, calls + 2, Errno::NOMEM);
+  assert_eq!(
+    ring.turn(Wait::now()),
+    Err(TurnError::Refused(OsError::new(Errno::AGAIN)))
+  );
+  assert_eq!(
+    ring.turn(Wait::now()),
+    Err(TurnError::Refused(OsError::new(Errno::NOMEM)))
+  );
+  turn(&mut ring);
+  let got = events(&mut ring);
+  let expected: Vec<String> = (0..10).map(|t| format!("{t}=0")).collect();
+  assert_eq!(got, expected);
+  assert_eq!(ring.strays(), 0);
+}
+
+/// A marked receive whose unread completion is `NOBUFS` or a transient error
+/// ends as `Cancelled` instead of waiting or retrying; a marked send whose
+/// unread completion is a transient error ends as `CANCELED` instead of retrying.
+#[test]
+fn a_marked_op_on_nobufs_or_transient_error_ends_as_cancelled() {
+  // Case 1: NOBUFS sitting unread in CQ when recv is cancelled.
+  {
+    let (sim, pool) = (Sim::new(Release::V6_18), pool_of(1));
+    let mut ring = ring_on(&sim, &pool);
+    let (s0, far0) = adopt(&sim, &mut ring);
+    let (s1, far1) = adopt(&sim, &mut ring);
+    ring.recv(s0, 0, 1).unwrap();
+    let op1 = ring.recv(s1, 0, 2).unwrap();
+    turn(&mut ring);
+    sim.send(&far0, b"a");
+    sim.send(&far1, b"b");
+    turn(&mut ring);
+    // op1's NOBUFS CQE is now unread in CQ; cancel before reading events.
+    assert!(ring.cancel(op1));
+    assert_eq!(events(&mut ring), ["1<a", "2!Cancelled"]);
+    assert_eq!(ring.waiting(), 0);
+  }
+
+  // Case 2: transient INTR on recv and send sitting unread in CQ when cancelled.
+  let (sim, mut ring) = ring(4);
+  let (sr, far_r) = adopt(&sim, &mut ring);
+  let (ss, _far_s) = adopt(&sim, &mut ring);
+  turn(&mut ring);
+  sim.send(&far_r, b"x");
+  let recv_op = ring.recv(sr, 0, 10).unwrap();
+  sim.choose(stop_with(3));
+  turn(&mut ring);
+  assert!(ring.cancel(recv_op));
+  assert_eq!(events(&mut ring), ["10!Cancelled"]);
+
+  let send_op = send(&mut ring, ss, vec![1; 8], 11);
+  // Take all entries, then fail the send with INTR (choice 0) or NOMEM (choice 1).
+  sim.choose([0, 1, 0]);
+  turn(&mut ring);
+  assert!(ring.cancel(send_op));
+  assert_eq!(events(&mut ring), ["11>0/8 cancelled"]);
+  assert_eq!(ring.strays(), 0);
+}
+
+/// Filling the operation table while socket slots remain refuses `accept` with
+/// `Full` without leaking the reserved socket slot, and refuses `connect` cleanly.
+#[test]
+fn accept_and_connect_when_ops_are_full_leak_no_socket_place() {
+  let sim = Sim::new(Release::V6_18);
+  sim.rule(|rules| rules.no_early_close = true);
+  let mut ring = Driver::new(sim.clone(), &sizes(1, 4, 4), &pool()).unwrap();
+  let listener = ring.adopt(sim.listener(true)).unwrap();
+  let to = sim.address(sim_listener(&ring, listener));
+  let busy = start(&mut ring, Work::Nop, None, 1);
+
+  assert_eq!(ring.accept(listener, 2), Err(SubmitError::Full));
+  let unconnected = ring.adopt(sim.socket()).unwrap();
+  assert_eq!(ring.connect(unconnected, to, 3), Err(SubmitError::Full));
+  // All 2 remaining socket places are still available (4 total).
+  let _s2 = adopt(&sim, &mut ring);
+  let _s3 = adopt(&sim, &mut ring);
+  assert!(ring.adopt(sim.connection().0).is_err());
+
+  turn(&mut ring);
+  assert_eq!(events(&mut ring), ["1=0"]);
+  assert!(!ring.cancel(busy));
+}
+
+/// An accept decodes an IPv6 peer address including port, flowinfo, and scope_id.
+#[test]
+fn an_accept_reads_an_ipv6_peer_address() {
+  use core::net::{Ipv6Addr, SocketAddrV6};
+
+  let (sim, mut ring) = ring(4);
+  let listener = ring.adopt(sim.listener(true)).unwrap();
+  ring.accept(listener, 1).unwrap();
+  turn(&mut ring);
+
+  let want = SocketAddrV6::new(
+    "2001:db8::7".parse::<Ipv6Addr>().unwrap(),
+    443,
+    0x0102_0304,
+    9,
+  );
+  let raw: Vec<u8> = [
+    &10_u16.to_ne_bytes()[..],
+    &want.port().to_be_bytes()[..],
+    &want.flowinfo().to_ne_bytes()[..],
+    &want.ip().octets()[..],
+    &want.scope_id().to_ne_bytes()[..],
+  ]
+  .concat();
+  assert_eq!(raw.len(), 28);
+  let _far = sim.connect(sim_listener(&ring, listener), &raw);
+  ring.turn(Wait::forever()).unwrap();
+  let (token, _socket, from) = accepted(&mut ring);
+  assert_eq!((token, from), (1, Some(SocketAddr::V6(want))));
+}
+
+/// Closing an idle socket with no operations suppresses a forever wait on its
+/// own, and an error on the internal waker poll disarms and re-arms cleanly.
+#[test]
+fn closed_idle_socket_alone_and_bell_error_recovery() {
+  let (sim, mut ring) = ring(2);
+  turn(&mut ring);
+  let (socket, _far) = adopt(&sim, &mut ring);
+  assert!(ring.close(socket, 42));
+  // No op ended; only `sockets.has_closed()` suppresses the wait.
+  ring.turn(Wait::forever()).unwrap();
+  assert_eq!(events(&mut ring), ["closed 42"]);
+
+  // Forge a CANCELED completion for the armed bell poll.
+  let bell = Key::first(2 + CANCELS);
+  sim.forge(Completion::new(
+    bell.pack(),
+    -Errno::CANCELED.raw_os_error(),
+    IoringCqeFlags::empty(),
+  ));
+  assert_eq!(events(&mut ring), NOTHING);
+  assert_eq!(ring.in_kernel(), 0);
+  // Next turn re-arms the bell so subsequent wakes work.
+  turn(&mut ring);
+  assert_eq!(ring.in_kernel(), 1);
+  let counter = Arc::clone(ring.counter());
+  sim.signal(&counter);
+  ring.turn(Wait::forever()).unwrap();
+  assert_eq!(events(&mut ring), ["woken"]);
+}
+
 /// The ways on which the ring leaks on purpose. CI runs them on their own, with
 /// leak checks off.
 #[cfg(memslab_leak_tests)]
@@ -1832,6 +2095,53 @@ mod leak {
     assert_ne!(ring.finish(Duration::from_secs(1)), 0);
     drop(ring);
     assert_eq!(sim.calls(Call::Enter), calls, "it asks for nothing more");
+    drop(pool);
+    assert_eq!(sim.finish_orphans(), 2);
+  }
+
+  /// `EBADR` from `enter` marks completions lost, refuses all later turns
+  /// without entering the kernel again, never finishes cleanly, and leaks what
+  /// the kernel may still touch.
+  #[test]
+  fn leak_after_ebadr_from_enter() {
+    let (sim, mut ring, pool, _far) = stubborn();
+    sim.rule(|rules| rules.no_cancel = false);
+    start(&mut ring, Work::Nop, None, 2);
+    let next_call = sim.calls(Call::Enter) + 1;
+    sim.refuse(Call::Enter, next_call, Errno::BADR);
+    assert_eq!(ring.turn(Wait::now()), Err(TurnError::Lost));
+    let calls = sim.calls(Call::Enter);
+    assert_eq!(ring.turn(Wait::forever()), Err(TurnError::Lost));
+    assert_eq!(sim.calls(Call::Enter), calls, "asks for nothing more");
+    assert_ne!(ring.finish(Duration::from_secs(1)), 0);
+    drop(ring);
+    assert_eq!(sim.calls(Call::Enter), calls);
+    drop(pool);
+    assert_eq!(sim.finish_orphans(), 2);
+  }
+
+  /// `EBADR` from `make_room` mid-batch marks completions lost and leaks held
+  /// tables safely on drop.
+  #[test]
+  fn leak_after_ebadr_from_make_room() {
+    let sim = Sim::new(Release::V6_18);
+    let pool = pool();
+    let (class, _) = pool.classes().next().unwrap();
+    let mut ring = Driver::new(sim.clone(), &sizes(12, 4, 4), &pool).unwrap();
+    let (socket, _far) = adopt(&sim, &mut ring);
+    let lease = pool.checkout_slot(class);
+    ring.start(Work::Read, Some(socket), 1, lease).unwrap();
+    turn(&mut ring);
+    for token in 2..10 {
+      start(&mut ring, Work::Nop, None, token);
+    }
+    let next_call = sim.calls(Call::Enter) + 1;
+    sim.refuse(Call::Enter, next_call, Errno::BADR);
+    assert_eq!(ring.turn(Wait::now()), Err(TurnError::Lost));
+    let calls = sim.calls(Call::Enter);
+    assert_eq!(ring.turn(Wait::now()), Err(TurnError::Lost));
+    assert_eq!(sim.calls(Call::Enter), calls);
+    drop(ring);
     drop(pool);
     assert_eq!(sim.finish_orphans(), 2);
   }
