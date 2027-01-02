@@ -128,3 +128,13 @@ fn drop_wipes_the_mark() {
   let kept = counting::take_probe().expect("probe caught the freed slab");
   assert_eq!(&kept[..SECRET.len()], SECRET);
 }
+
+#[test]
+fn new_past_address_space_refuses_without_allocating() {
+  let (res, counts) = measure(|| ScratchSlab::new(usize::MAX));
+  assert_eq!(counts, Counts::default());
+  match res {
+    Err(failed) => assert_eq!(failed.bytes(), usize::MAX),
+    Ok(_) => panic!("expected refusal, got Ok"),
+  }
+}

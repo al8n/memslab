@@ -180,3 +180,28 @@ fn debug_prints_no_byte() {
   assert!(!text.contains("SECRET"), "leaked SECRET in {text}");
   assert!(!text.contains("83"), "leaked byte 83 ('S') in {text}");
 }
+
+#[test]
+fn stats_counters_saturate_at_u64_max() {
+  let cache = LocalVecCache::new(VecCacheConfig::new(1, 64).with_max_capacity(128)).unwrap();
+  cache.misses.set(u64::MAX);
+  cache.full.set(u64::MAX);
+  cache.undersized.set(u64::MAX);
+  cache.oversized.set(u64::MAX);
+
+  assert_eq!(cache.recycle(Vec::with_capacity(32)), Recycled::Undersized);
+  assert_eq!(
+    cache.recycle(Vec::with_capacity(cache.accept_max() + 1)),
+    Recycled::Oversized
+  );
+  assert_eq!(cache.recycle(Vec::with_capacity(64)), Recycled::Full);
+  let held = cache.take().unwrap();
+  assert!(cache.take().is_none());
+
+  let stats = cache.stats();
+  assert_eq!(stats.misses(), u64::MAX);
+  assert_eq!(stats.full(), u64::MAX);
+  assert_eq!(stats.undersized(), u64::MAX);
+  assert_eq!(stats.oversized(), u64::MAX);
+  assert_eq!(cache.recycle(held), Recycled::Cached);
+}

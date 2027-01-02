@@ -507,3 +507,26 @@ fn into_vec_wipes_the_stale_tail_when_asked() {
     assert_eq!(tail, want, "zeroize: {zeroize}");
   }
 }
+
+#[test]
+fn fallback_and_oversize_counters_saturate_at_u32_max() {
+  let pool = two();
+  pool.exhausted[0].set(u32::MAX);
+  pool.count_fallback(c0());
+  assert_eq!(pool.fallbacks(c0()), u32::MAX);
+
+  pool.oversize.set(u32::MAX);
+  pool.count_oversize();
+  assert_eq!(pool.oversize_fallbacks(), u32::MAX);
+}
+
+#[test]
+fn compacting_slab_relocate_keeps_hwm() {
+  let pool = inner(&[ClassSpec::new(4096, 1)], true);
+  let mut l = lease(&pool);
+  l.extend_from_slice(b"SECRETSECRET").unwrap();
+  l.consume(6).unwrap();
+  let moved = l.relocate(10).unwrap();
+  assert_eq!(moved.data(), b"SECRET");
+  assert_eq!(moved.hwm, 12);
+}
