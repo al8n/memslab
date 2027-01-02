@@ -19,8 +19,8 @@ mod driver {
   };
 
   use memslab::{
-    HeapBufPool, HeapLease, LocalSlabPool, LocalVecCache, PoolConfig, Recycled, ScratchSlab,
-    SizeClass, SlabLease, VecCacheConfig,
+    ClassSpec, HeapBufPool, HeapLease, LocalSlabPool, LocalVecCache, PoolConfig, Recycled,
+    ScratchSlab, SizeClass, SlabLease, VecCacheConfig,
   };
 
   const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -169,6 +169,7 @@ mod driver {
       pool: LocalSlabPool,
       class_16k: SizeClass,
     },
+    SlabFallback(LocalSlabPool),
     SlabLease {
       _pool: LocalSlabPool,
       lease: RefCell<SlabLease>,
@@ -200,6 +201,14 @@ mod driver {
     drop(pool.checkout_class(class_16k).expect("prime 16 KiB slot"));
     drop(pool.checkout(64 * 1024).expect("prime 64 KiB slot"));
     Fixture::Slab { pool, class_16k }
+  }
+
+  fn build_slab_fallback() -> Fixture {
+    // One 4 KiB class so an 8 KiB checkout takes the heap-backed fallback path
+    // while staying well below the system allocator's mmap threshold.
+    let pool = LocalSlabPool::new(PoolConfig::new().with_classes(&[ClassSpec::new(4096, 4)]))
+      .expect("build fallback LocalSlabPool");
+    Fixture::SlabFallback(pool)
   }
 
   fn build_slab_wiping() -> Fixture {
@@ -416,6 +425,43 @@ mod driver {
   }
 
   #[inline(never)]
+  fn run_slab_into_vec(f: &Fixture) -> u64 {
+    let Fixture::SlabFallback(pool) = f else {
+      unreachable!()
+    };
+    let pool = black_box(pool);
+    let mut acc = ACC_INIT;
+    for _ in 0..64 {
+      let mut lease = pool.checkout(black_box(8192)).expect("fallback checkout");
+      lease.extend_from_slice(&KIB).expect("extend");
+      lease.consume(CHUNK_64.len()).expect("consume");
+      let v = lease.into_vec().expect("heap-backed into_vec");
+      acc = fold(acc, v.len() as u64 ^ u64::from(v[0]));
+      drop(v);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_slab_to_vec(f: &Fixture) -> u64 {
+    let Fixture::Slab { pool, class_16k } = f else {
+      unreachable!()
+    };
+    let pool = black_box(pool);
+    let class = black_box(*class_16k);
+    let mut acc = ACC_INIT;
+    for _ in 0..128 {
+      let mut lease = pool.checkout_class(class).expect("checkout");
+      lease.extend_from_slice(&KIB).expect("extend");
+      let v = lease.to_vec().expect("to_vec");
+      acc = fold(acc, v.len() as u64 ^ u64::from(v[0]));
+      drop(v);
+      drop(lease);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
   fn run_slab_wipe_return(f: &Fixture) -> u64 {
     let Fixture::Slab { pool, class_16k } = f else {
       unreachable!()
@@ -487,6 +533,45 @@ mod driver {
       lease.compact();
       acc = fold(acc, lease.len() as u64 ^ u64::from(lease.data()[0]));
       lease.clear();
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_heap_into_vec(f: &Fixture) -> u64 {
+    let Fixture::Heap(pool) = f else {
+      unreachable!()
+    };
+    let pool = black_box(pool);
+    let mut acc = ACC_INIT;
+    for _ in 0..64 {
+      let mut lease = pool.checkout(black_box(4096)).expect("heap checkout");
+      lease.extend_from_slice(&KIB).expect("extend");
+      lease.consume(CHUNK_64.len()).expect("consume");
+      let v = lease.into_vec();
+      acc = fold(acc, v.len() as u64 ^ u64::from(v[0]));
+      drop(v);
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_heap_relocate(f: &Fixture) -> u64 {
+    let Fixture::Heap(pool) = f else {
+      unreachable!()
+    };
+    let pool = black_box(pool);
+    let mut acc = ACC_INIT;
+    for _ in 0..64 {
+      let mut lease = pool.checkout(black_box(16 * 1024)).expect("heap checkout");
+      lease.extend_from_slice(&KIB).expect("extend");
+      lease.consume(CHUNK_64.len()).expect("consume");
+      let grown = lease.relocate(black_box(64 * 1024)).expect("heap relocate");
+      acc = fold(
+        acc,
+        grown.capacity() as u64 ^ grown.len() as u64 ^ u64::from(grown.data()[0]),
+      );
+      drop(grown);
     }
     black_box(acc)
   }
@@ -592,6 +677,18 @@ mod driver {
       run: run_slab_into_shared,
     },
     Case {
+      name: "slab_into_vec",
+      expect_zero_alloc: false,
+      build: build_slab_fallback,
+      run: run_slab_into_vec,
+    },
+    Case {
+      name: "slab_to_vec",
+      expect_zero_alloc: false,
+      build: build_slab,
+      run: run_slab_to_vec,
+    },
+    Case {
       name: "slab_wipe_return",
       expect_zero_alloc: true,
       build: build_slab_wiping,
@@ -614,6 +711,18 @@ mod driver {
       expect_zero_alloc: true,
       build: build_heap_lease,
       run: run_heap_window_ops,
+    },
+    Case {
+      name: "heap_into_vec",
+      expect_zero_alloc: false,
+      build: build_heap,
+      run: run_heap_into_vec,
+    },
+    Case {
+      name: "heap_relocate",
+      expect_zero_alloc: false,
+      build: build_heap,
+      run: run_heap_relocate,
     },
     Case {
       name: "scratch_scope_take",
